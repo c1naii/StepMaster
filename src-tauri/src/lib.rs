@@ -1,4 +1,5 @@
 //! StepMaster backend. Each module = one section of the app (see src/modules in the UI).
+mod autosort;
 mod cleanup;
 mod diagnostics;
 mod disk;
@@ -141,6 +142,7 @@ pub fn run() {
                     eprintln!("tray: {e}");
                 }
                 wallpaper::start(handle.clone(), autostart_launch);
+                autosort::start(handle.clone());
                 if let Err(e) = settings::apply_hotkey(&handle, &hotkey) {
                     eprintln!("hotkey: {e}");
                 }
@@ -189,6 +191,9 @@ pub fn run() {
             system::app_info,
             settings::settings_get,
             settings::settings_set,
+            autosort::autosort_get,
+            autosort::autosort_set,
+            autosort::autosort_run,
             tools::relaunch_as_admin,
             tools::open_tool,
             tools::open_data_dir,

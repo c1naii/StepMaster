@@ -290,7 +290,7 @@ pub fn update_notes(state: tauri::State<'_, AppState>) -> Notes {
 
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Res<Check> {
-    let found = find_update(env!("CARGO_PKG_VERSION")).await?;
+    let found = find_update(&crate::notify::local_version()).await?;
     let available = found.is_some();
     *app.state::<AppState>().update.lock() = found;
     Ok(Check { available })
@@ -358,6 +358,10 @@ struct Progress {
 pub async fn update_install(app: AppHandle) -> Res<()> {
     // A double click on "Update" must not run two downloads/swaps at once.
     static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Dev preview of the popup (SM_FAKE_VERSION): never swap the dev build for a release.
+    if crate::notify::preview_version().is_some() {
+        return Err(tr("Это предпросмотр: обновление не устанавливается", "This is a preview: the update isn't installed"));
+    }
     if UPDATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(tr("Обновление уже идёт", "Update is already in progress"));
     }

@@ -43,6 +43,9 @@ export function entryText(e: JournalEntry, t: Dict, lang: Lang): string {
   else if (e.kind === "recycle") {
     const [n, bytes] = e.detail.split("|");
     detail = `${n} · ${formatBytes(Number(bytes) || 0, lang)}`;
+  } else if (e.kind === "autosort") {
+    // Folder path -> its name ("C:\\Users\\Step\\Downloads" -> "Downloads").
+    return fmt((j.kinds as Record<string, string>).autosort, { target: e.target.split("\\").pop() ?? e.target, detail });
   } else if (e.kind === "diag_fix") detail = (t.diag.fixes as Record<string, string>)[e.target] ?? e.target;
   const tpl = (j.kinds as Record<string, string>)[e.kind];
   if (!tpl) return e.target || e.kind;

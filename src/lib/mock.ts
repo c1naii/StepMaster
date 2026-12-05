@@ -158,6 +158,15 @@ function programs(): ProgramInfo[] {
 
 let mockCancel = false;
 
+const autosort = {
+  options: { enabled: false, downloads: true, desktop: false, delay: 60, rename: true, off: [] as string[], dirs: {} as Record<string, string> },
+  lastRun: 0,
+  lastMoved: 0,
+  totalMoved: 0,
+  downloadsPath: "C:\\Users\\Step\\Downloads",
+  desktopPath: "C:\\Users\\Step\\Desktop",
+};
+
 const handlers: Record<string, (args: Record<string, unknown>) => unknown | Promise<unknown>> = {
   app_info: (): AppInfo => ({
     version: "1.0.0",
@@ -461,6 +470,21 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
       mk(mode() === "worst" ? LONG + ".exe" : "game_setup.exe", 2.3 * GB, "installers", 1, []),
     ];
     return { root: base, total: items.reduce((s, i) => s + i.size, 0), items };
+  },
+  autosort_get: () => ({ ...autosort, options: { ...autosort.options } }),
+  autosort_set: async (a) => {
+    await sleep(150);
+    if (mode() === "error") throw "Не удалось сохранить";
+    autosort.options = a.options as typeof autosort.options;
+    return { ...autosort };
+  },
+  autosort_run: async () => {
+    await sleep(900);
+    const n = mode() === "empty" ? 0 : 7;
+    autosort.lastRun = Math.floor(Date.now() / 1000);
+    autosort.lastMoved = n;
+    autosort.totalMoved += n;
+    return { ...autosort };
   },
   diag_last: () => null,
   diag_run: async (a) => {

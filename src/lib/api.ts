@@ -36,7 +36,7 @@ import type {
   WingetHit,
   WifiProfile,
 } from "./types";
-import type { DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallState, WhatsNew, WifiAnalysis } from "./types";
+import type { AutoSortOptions, AutoSortState, DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallState, WhatsNew, WifiAnalysis } from "./types";
 import { mock } from "./mock";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -132,6 +132,10 @@ export const api = {
   duplicatesScan: (path: string) => call<DuplicateGroup[]>("duplicates_scan", { path }),
   recycle: (paths: string[]) => call<RecycleResult>("fs_recycle", { paths }),
   downloadsScan: (place: "downloads" | "desktop") => call<DownloadsReport>("downloads_scan", { place }),
+  autosortGet: () => call<AutoSortState>("autosort_get"),
+  autosortSet: (options: AutoSortOptions) => call<AutoSortState>("autosort_set", { options }),
+  /** Sorts right away (ignores the delay); the state's lastMoved says how many files moved. */
+  autosortRun: () => call<AutoSortState>("autosort_run"),
 
   // diagnostics
   diagRun: (defenderScan: boolean) => call<DiagReport>("diag_run", { defenderScan }),

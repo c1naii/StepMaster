@@ -33,6 +33,8 @@ pub enum Undo {
     Proxy { enable: u32 },
     /// Previous refresh rate of a monitor (GDI device name, e.g. \\.\DISPLAY1).
     Refresh { device: String, hz: u32 },
+    /// Files auto-sort moved: (where it was, where it is now).
+    Moves { moves: Vec<(String, String)> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -140,6 +142,39 @@ pub fn add_at(dir: &Path, kind: &str, target: &str, detail: &str, undo: Option<U
     let _ = write_json(&path(dir), &list);
 }
 
+/// Auto-sort runs every minute: its moves join the newest entry of the same kind and folder
+/// (not yet put back, younger than `window` seconds, under `max` moves) instead of adding a
+/// row per file. "Put back" on that row returns all of them.
+pub fn add_moves(app: &AppHandle, kind: &str, target: &str, moves: Vec<(String, String)>, window: u64, max: usize) {
+    add_moves_at(&app.state::<AppState>().data_dir, kind, target, moves, window, max);
+}
+
+pub fn add_moves_at(dir: &Path, kind: &str, target: &str, moves: Vec<(String, String)>, window: u64, max: usize) {
+    let _g = LOCK.lock();
+    let mut list = load(dir);
+    let t = now();
+    if let Some(i) = list.iter().position(|e| e.kind == kind && e.target == target) {
+        let e = &mut list[i];
+        if let Some(Undo::Moves { moves: old }) = e.undo.as_mut() {
+            if !e.reverted && t.saturating_sub(e.at) < window && old.len() + moves.len() <= max {
+                old.extend(moves);
+                e.detail = old.len().to_string();
+                e.at = t;
+                // Newest first: the updated row moves to the top.
+                let row = list.remove(i);
+                list.insert(0, row);
+                let _ = write_json(&path(dir), &list);
+                return;
+            }
+        }
+    }
+    let id = list.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    let detail = moves.len().to_string();
+    list.insert(0, Entry { id, at: t, kind: kind.into(), target: target.into(), detail, undo: Some(Undo::Moves { moves }), reverted: false });
+    list.truncate(MAX_ENTRIES);
+    let _ = write_json(&path(dir), &list);
+}
+
 pub fn add(app: &AppHandle, kind: &str, target: &str, detail: &str, undo: Option<Undo>) {
     add_at(&app.state::<AppState>().data_dir, kind, target, detail, undo);
 }
@@ -241,6 +276,7 @@ fn apply(dir: &Path, undo: &Undo) -> Res<()> {
             }
             util::ps_timeout(&script, 60).map(|_| ())
         }
+        Undo::Moves { moves } => crate::autosort::undo_moves(dir, moves),
         Undo::GpuPref { exe, value } => crate::games::gpu_pref_restore(exe, value.as_deref()),
         Undo::Power { guid } => {
             if guid.len() != 36 || !guid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
@@ -279,6 +315,25 @@ mod tests {
             add_at(&dir, "cleanup", "", "1", None);
         }
         assert_eq!(load(&dir).len(), MAX_ENTRIES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_merge_into_one_row() {
+        let dir = std::env::temp_dir().join(format!("sm-journal-moves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(path(&dir));
+        let mv = |n: &str| vec![(format!("C:/D/{n}"), format!("C:/D/Docs/{n}"))];
+        add_moves_at(&dir, "autosort", "C:/D", mv("a"), 3600, 10);
+        add_at(&dir, "cleanup", "", "1", None);
+        add_moves_at(&dir, "autosort", "C:/D", mv("b"), 3600, 10);
+        let list = load(&dir);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].kind, "autosort");
+        assert_eq!(list[0].detail, "2");
+        // Over the cap: a new row.
+        add_moves_at(&dir, "autosort", "C:/D", (0..10).flat_map(|i| mv(&i.to_string())).collect(), 3600, 10);
+        assert_eq!(load(&dir).len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

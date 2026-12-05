@@ -15,7 +15,7 @@ pub static CHECK_ONLY: AtomicBool = AtomicBool::new(false);
 pub const TASK_NAME: &str = "StepMaster Update Check";
 const LABEL: &str = "toast";
 const WIDTH: f64 = 372.0;
-const HEIGHT: f64 = 276.0;
+const HEIGHT: f64 = 176.0;
 const MARGIN: f64 = 12.0;
 
 /// Creates or removes the logon task (follows the "update notifications" setting).
@@ -82,7 +82,7 @@ pub fn preview_version() -> Option<String> {
     }
 }
 
-fn local_version() -> String {
+pub fn local_version() -> String {
     preview_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 

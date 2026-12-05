@@ -232,7 +232,34 @@ export interface ProgramInfo {
 export type StoppableOp = "diag" | "cleanup" | "speed" | "dupes" | "defender" | "repair";
 
 /** How a journal entry is put back (only the type matters to the UI). */
-export type JournalUndo = { type: "serviceMode" | "serviceRun" | "startup" | "dns" | "firewall" | "gpuPref" | "gameMode" };
+export type JournalUndo = { type: "serviceMode" | "serviceRun" | "startup" | "dns" | "firewall" | "gpuPref" | "gameMode" | "moves" };
+
+/** File types the auto-sort knows, in display order. */
+export const SORT_CATS = ["pictures", "documents", "videos", "audio", "archives", "installers", "images", "torrents", "other"] as const;
+export type SortCat = (typeof SORT_CATS)[number];
+
+export interface AutoSortOptions {
+  enabled: boolean;
+  downloads: boolean;
+  desktop: boolean;
+  /** Minutes a file stays in place first: 0, 60, 1440 or 10080. */
+  delay: number;
+  rename: boolean;
+  /** Types left where they are. */
+  off: SortCat[];
+  /** Type -> the user's own folder. */
+  dirs: Partial<Record<SortCat, string>>;
+}
+
+export interface AutoSortState {
+  options: AutoSortOptions;
+  /** Unix seconds of the last pass (0 = never). */
+  lastRun: number;
+  lastMoved: number;
+  totalMoved: number;
+  downloadsPath: string;
+  desktopPath: string;
+}
 
 /** One change made by StepMaster ("What StepMaster changed"). */
 export interface JournalEntry {

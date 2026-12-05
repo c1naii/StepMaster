@@ -212,29 +212,8 @@ export function UpdateModal() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notes, setNotes] = useState<UpdateNotes | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const updateRef = useRef<HTMLButtonElement>(null);
-  // "What's new" comes with the check; read it whenever the window opens.
-  useEffect(() => {
-    if (!open) {
-      setNotes(null);
-      return;
-    }
-    let alive = true;
-    api
-      .updateNotes()
-      .then((n) => alive && setNotes(n))
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [open]);
-  const sections = (notes?.sections ?? []).filter((s) => s.items.length > 0);
-  const hasNotes = sections.length > 0;
-  const [bannerOk, setBannerOk] = useState(true);
-  useEffect(() => setBannerOk(true), [notes?.image]);
-  const banner = bannerOk ? notes?.image : null;
   useModalKeys(open, boxRef, updateRef, () => {
     if (!busy) setOpen(false);
   });
@@ -287,28 +266,16 @@ export function UpdateModal() {
         <motion.div className="modal-backdrop" key="update" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
           <motion.div
             ref={boxRef}
-            className={`modal update-modal ${banner ? "has-banner" : ""}`}
+            className="modal update-modal"
             role="dialog"
             aria-modal="true"
             aria-label={t.update.title}
             {...modalMotion(calm)}
           >
-            {banner ? (
-              <div className="update-banner">
-                <img src={banner} alt="" onError={() => setBannerOk(false)} />
-              </div>
-            ) : (
-              <img src="/logo-mark.png" alt="" width={36} height={36} style={{ marginBottom: 20 }} />
-            )}
-            <div className="update-body">
+            <img src="/logo-mark.png" alt="" width={36} height={36} style={{ marginBottom: 20 }} />
             <h2 className="modal-title">{t.update.title}</h2>
-            <p className="modal-text">{t.update.text}</p>
-            {hasNotes ? (
-              <NotesList sections={sections} label={t.update.title} />
-            ) : null}
             {busy ? (
-              <div style={{ marginTop: 22, display: "grid", gap: 10 }}>
-                <div className="small muted">{t.update.downloading}</div>
+              <div style={{ marginTop: 18 }}>
                 <Bar value={progress ?? 0} thin indeterminate={progress === null} />
               </div>
             ) : null}
@@ -318,13 +285,9 @@ export function UpdateModal() {
               </div>
             ) : null}
             <div className="modal-actions">
-              <button className="btn btn-secondary" disabled={busy} onClick={() => setOpen(false)}>
-                {t.update.later}
-              </button>
               <button ref={updateRef} className="btn btn-primary" disabled={busy} onClick={() => void start()}>
-                {t.update.update}
+                {busy ? `${Math.round(progress ?? 0)}%` : t.update.update}
               </button>
-            </div>
             </div>
           </motion.div>
         </motion.div>
