@@ -195,6 +195,8 @@ export const es: Dict = {
       quick: "Rápido:",
       badSite: "No parece una dirección de sitio",
       autoBadge: "auto",
+      winFolders: "Usar carpetas de Windows",
+      winFoldersDesc: "Imágenes a Imágenes, vídeos a Vídeos, música a Música, documentos a Documentos. El resto se ordena dentro de Descargas",
       openSettings: "Ajustes",
     },
     tabDownloads: "Descargas",

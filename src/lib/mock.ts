@@ -163,18 +163,25 @@ const autosort = {
     enabled: false,
     downloads: true,
     desktop: false,
-    delay: 60,
+    delay: 0,
     rename: true,
     off: [] as string[],
     dirs: {} as Record<string, string>,
     sources: {} as Record<string, { site: string; folder: string }[]>,
     bySite: [] as string[],
+    windowsFolders: true,
   },
   lastRun: 0,
   lastMoved: 0,
   totalMoved: 0,
   downloadsPath: "C:\\Users\\Step\\Downloads",
   desktopPath: "C:\\Users\\Step\\Desktop",
+  winDirs: {
+    pictures: "C:\\Users\\Step\\Pictures",
+    videos: "C:\\Users\\Step\\Videos",
+    audio: "C:\\Users\\Step\\Music",
+    documents: "C:\\Users\\Step\\Documents",
+  } as Record<string, string>,
 };
 
 const handlers: Record<string, (args: Record<string, unknown>) => unknown | Promise<unknown>> = {

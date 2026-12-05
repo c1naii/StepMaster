@@ -195,6 +195,8 @@ export const zh: Dict = {
       quick: "快速：",
       badSite: "这看起来不像网站地址",
       autoBadge: "自动",
+      winFolders: "使用 Windows 文件夹",
+      winFoldersDesc: "图片放入“图片”，视频放入“视频”，音乐放入“音乐”，文档放入“文档”。其余文件在“下载”内整理",
       openSettings: "设置",
     },
     tabDownloads: "下载",

@@ -253,6 +253,8 @@ export interface AutoSortOptions {
   sources: Partial<Record<SortCat, SourceRule[]>>;
   /** Types that get a sub-folder per site automatically. */
   bySite: SortCat[];
+  /** Pictures / videos / music / documents go to the Windows folders of the same name. */
+  windowsFolders: boolean;
 }
 
 export interface SourceRule {
@@ -277,6 +279,8 @@ export interface AutoSortState {
   totalMoved: number;
   downloadsPath: string;
   desktopPath: string;
+  /** Type -> its Windows folder (only the types that have one). */
+  winDirs: Partial<Record<SortCat, string>>;
 }
 
 /** One change made by StepMaster ("What StepMaster changed"). */

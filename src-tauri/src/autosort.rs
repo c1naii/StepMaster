@@ -46,6 +46,9 @@ pub struct Options {
     pub sources: BTreeMap<String, Vec<SourceRule>>,
     /// Types whose files get a sub-folder per site on their own (Documents\gosuslugi.ru).
     pub by_site: Vec<String>,
+    /// Pictures / videos / music / documents go to the Windows folders of the same name
+    /// (Изображения, Видео…) instead of sub-folders of Downloads.
+    pub windows_folders: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -59,7 +62,7 @@ pub struct SourceRule {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { enabled: false, downloads: true, desktop: false, delay: 60, rename: true, off: Vec::new(), dirs: BTreeMap::new(), sources: BTreeMap::new(), by_site: Vec::new() }
+        Self { enabled: false, downloads: true, desktop: false, delay: 0, rename: true, off: Vec::new(), dirs: BTreeMap::new(), sources: BTreeMap::new(), by_site: Vec::new(), windows_folders: true }
     }
 }
 
@@ -91,6 +94,8 @@ pub struct SortState {
     pub total_moved: u64,
     pub downloads_path: String,
     pub desktop_path: String,
+    /// Type -> its Windows folder (Изображения…), for the four types that have one.
+    pub win_dirs: BTreeMap<String, String>,
 }
 
 fn now() -> u64 {
@@ -104,7 +109,7 @@ fn file(data: &Path) -> PathBuf {
 fn load(data: &Path) -> Saved {
     let mut s: Saved = std::fs::read_to_string(file(data)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     if !DELAYS.contains(&s.options.delay) {
-        s.options.delay = 60;
+        s.options.delay = 0;
     }
     s
 }
@@ -281,6 +286,26 @@ fn age_of(md: &std::fs::Metadata, now: SystemTime) -> u64 {
 }
 
 /// The user's own folder for a type, if it is still usable.
+/// The Windows folder for a type (where the user moved it, if they did), when it is usable.
+fn windows_dir(cat: &str) -> Option<PathBuf> {
+    let (value, fallback) = match cat {
+        "pictures" => ("My Pictures", "Pictures"),
+        "videos" => ("My Video", "Videos"),
+        "audio" => ("My Music", "Music"),
+        "documents" => ("Personal", "Documents"),
+        _ => return None,
+    };
+    known_folder(value, fallback).filter(|p| valid_target(p).is_ok())
+}
+
+/// Where a type goes: the user's own folder, else the Windows folder (if that option is on),
+/// else a sub-folder next to the file (Downloads\Архивы).
+fn type_dir(o: &Options, cat: &str, base: &Path) -> PathBuf {
+    custom_dir(o, cat)
+        .or_else(|| if o.windows_folders { windows_dir(cat) } else { None })
+        .unwrap_or_else(|| pick_dir(base, names(cat)))
+}
+
 fn custom_dir(o: &Options, cat: &str) -> Option<PathBuf> {
     let p = PathBuf::from(o.dirs.get(cat)?);
     valid_target(&p).ok().map(|_| p)
@@ -377,7 +402,7 @@ fn sort_folder(root: &Path, base: &Path, desktop: bool, telegram: bool, delay_se
         if telegram && sub.is_none() {
             continue;
         }
-        let type_dir = custom_dir(o, cat).unwrap_or_else(|| pick_dir(base, names(cat)));
+        let type_dir = type_dir(o, cat, base);
         let dir = sub.map(|s| type_dir.join(s)).unwrap_or(type_dir);
         if std::fs::create_dir_all(&dir).is_err() || crate::fsops::is_reparse_path(&dir) {
             continue;
@@ -457,6 +482,7 @@ fn state_of(data: &Path) -> SortState {
         total_moved: s.total_moved,
         downloads_path: p(dl),
         desktop_path: p(desk),
+        win_dirs: CATS.iter().filter_map(|c| windows_dir(c).map(|d| (c.to_string(), d.to_string_lossy().to_string()))).collect(),
     }
 }
 
@@ -532,7 +558,7 @@ pub async fn autosort_set(app: AppHandle, options: Options) -> Res<SortState> {
             let mut s = load(&data);
             let mut o = options;
             if !DELAYS.contains(&o.delay) {
-                o.delay = 60;
+                o.delay = 0;
             }
             o.off.retain(|c| CATS.contains(&c.as_str()));
             o.dirs.retain(|c, p| CATS.contains(&c.as_str()) && !p.trim().is_empty());
@@ -723,6 +749,23 @@ mod tests {
         assert!(wants_telegram(&o));
         assert_eq!(source_folder(&o, "audio", &p, true).as_deref(), Some("Telegram"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn windows_folders_only_for_four_types() {
+        assert!(windows_dir("archives").is_none());
+        assert!(windows_dir("installers").is_none());
+        let o = Options::default();
+        assert!(o.windows_folders && o.delay == 0);
+        let base = std::env::temp_dir();
+        // Archives stay next to the file even with the option on.
+        assert!(type_dir(&o, "archives", &base).starts_with(&base));
+        // On a normal PC Pictures exists: pictures go there, not into the temp base.
+        if let Some(pics) = windows_dir("pictures") {
+            assert_eq!(type_dir(&o, "pictures", &base), pics);
+        }
+        let off = Options { windows_folders: false, ..Options::default() };
+        assert!(type_dir(&off, "pictures", &base).starts_with(&base));
     }
 
     #[test]

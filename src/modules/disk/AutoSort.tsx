@@ -143,6 +143,13 @@ export function AutoSort() {
         </div>
         <div className="setting-row" style={dim}>
           <div className="setting-text">
+            <div className="setting-title">{a.winFolders}</div>
+            <div className="setting-desc">{a.winFoldersDesc}</div>
+          </div>
+          <Toggle checked={o.windowsFolders} disabled={saving} label={a.winFolders} onChange={(v) => void save({ windowsFolders: v })} />
+        </div>
+        <div className="setting-row" style={dim}>
+          <div className="setting-text">
             <div className="setting-title">{a.rename}</div>
             <div className="setting-desc">{a.renameDesc}</div>
           </div>
@@ -155,7 +162,7 @@ export function AutoSort() {
         <div className="list">
           {SORT_CATS.map((cat) => {
             const on = !o.off.includes(cat);
-            const dir = o.dirs[cat];
+            const dir = o.dirs[cat] ?? (o.windowsFolders ? st.winDirs[cat] : undefined);
             const label = t.disk.cat[cat];
             const rules = o.sources[cat] ?? [];
             // Rules count; "auto" when only "folder per site" is on.
@@ -170,7 +177,7 @@ export function AutoSort() {
                     {!on ? a.left : dir ? dir : fmt(a.defaultDir, { name: label })}
                   </div>
                 </div>
-                {dir ? (
+                {o.dirs[cat] ? (
                   <button className="icon-btn" aria-label={a.reset} title={a.reset} disabled={saving} onClick={() => resetDir(cat)}>
                     <RotateCcw size={15} />
                   </button>
