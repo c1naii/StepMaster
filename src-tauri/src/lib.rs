@@ -17,6 +17,7 @@ mod programs;
 mod protection;
 mod services;
 mod settings;
+mod sites;
 #[cfg(test)]
 mod smoke;
 mod startup;
@@ -194,6 +195,7 @@ pub fn run() {
             autosort::autosort_get,
             autosort::autosort_set,
             autosort::autosort_run,
+            autosort::autosort_sites,
             tools::relaunch_as_admin,
             tools::open_tool,
             tools::open_data_dir,

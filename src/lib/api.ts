@@ -36,7 +36,7 @@ import type {
   WingetHit,
   WifiProfile,
 } from "./types";
-import type { AutoSortOptions, AutoSortState, DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallState, WhatsNew, WifiAnalysis } from "./types";
+import type { AutoSortOptions, AutoSortState, SiteSeen, DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallState, WhatsNew, WifiAnalysis } from "./types";
 import { mock } from "./mock";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -136,6 +136,7 @@ export const api = {
   autosortSet: (options: AutoSortOptions) => call<AutoSortState>("autosort_set", { options }),
   /** Sorts right away (ignores the delay); the state's lastMoved says how many files moved. */
   autosortRun: () => call<AutoSortState>("autosort_run"),
+  autosortSites: () => call<SiteSeen[]>("autosort_sites"),
 
   // diagnostics
   diagRun: (defenderScan: boolean) => call<DiagReport>("diag_run", { defenderScan }),

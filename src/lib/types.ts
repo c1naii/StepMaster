@@ -249,6 +249,24 @@ export interface AutoSortOptions {
   off: SortCat[];
   /** Type -> the user's own folder. */
   dirs: Partial<Record<SortCat, string>>;
+  /** Type -> "files from this site go to this sub-folder" rules. */
+  sources: Partial<Record<SortCat, SourceRule[]>>;
+  /** Types that get a sub-folder per site automatically. */
+  bySite: SortCat[];
+}
+
+export interface SourceRule {
+  /** "pinterest.com", "pinterest" (any pinterest.*) or "telegram". */
+  site: string;
+  /** Sub-folder name; empty = the site's name (filled in by the backend). */
+  folder: string;
+}
+
+/** A site the user's downloads came from (suggestions for rules). */
+export interface SiteSeen {
+  site: string;
+  name: string;
+  count: number;
 }
 
 export interface AutoSortState {

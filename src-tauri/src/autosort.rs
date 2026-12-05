@@ -42,11 +42,24 @@ pub struct Options {
     pub off: Vec<String>,
     /// Type -> the user's own folder for it (anywhere, any drive). Missing = default folder.
     pub dirs: BTreeMap<String, String>,
+    /// Type -> "files from this site go to this sub-folder" rules, checked in order.
+    pub sources: BTreeMap<String, Vec<SourceRule>>,
+    /// Types whose files get a sub-folder per site on their own (Documents\gosuslugi.ru).
+    pub by_site: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRule {
+    /// Site key from sites::normalize ("pinterest.com", "pinterest", "telegram").
+    pub site: String,
+    /// Sub-folder name inside the type's folder.
+    pub folder: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { enabled: false, downloads: true, desktop: false, delay: 60, rename: true, off: Vec::new(), dirs: BTreeMap::new() }
+        Self { enabled: false, downloads: true, desktop: false, delay: 60, rename: true, off: Vec::new(), dirs: BTreeMap::new(), sources: BTreeMap::new(), by_site: Vec::new() }
     }
 }
 
@@ -306,15 +319,48 @@ fn move_file(from: &Path, to: &Path) -> bool {
     true
 }
 
+/// Telegram Desktop saves into its own folder inside Downloads and leaves no address on files.
+// shortcut: only the default Telegram folder is known; a custom one in Telegram's settings isn't.
+fn telegram_dir(downloads: &Path) -> PathBuf {
+    downloads.join("Telegram Desktop")
+}
+
+/// Is any rule (or "by site") interested in Telegram files? Otherwise that folder is left alone.
+fn wants_telegram(o: &Options) -> bool {
+    let on = |c: &String| !o.off.contains(c);
+    o.by_site.iter().any(on) || o.sources.iter().any(|(c, rules)| on(c) && rules.iter().any(|r| r.site == crate::sites::TELEGRAM))
+}
+
+/// Sub-folder by where the file came from: the first matching rule, else (if this type is
+/// sorted by site) the site's own name. None = straight into the type's folder.
+fn source_folder(o: &Options, cat: &str, path: &Path, telegram: bool) -> Option<String> {
+    let rules = o.sources.get(cat).map(Vec::as_slice).unwrap_or(&[]);
+    let auto = o.by_site.iter().any(|c| c == cat);
+    if rules.is_empty() && !auto {
+        return None; // don't read the file's mark when nothing would use it
+    }
+    let sites = if telegram { vec![crate::sites::TELEGRAM.to_string()] } else { crate::sites::of_file(path) };
+    if let Some(r) = rules.iter().find(|r| sites.iter().any(|s| crate::sites::matches(&r.site, s))) {
+        // Checked again here: autosort.json is writable without admin rights, and a name like
+        // "..\..\Windows" must never steer an elevated move.
+        return crate::sites::folder_name(&r.folder);
+    }
+    if auto {
+        return sites.first().and_then(|s| crate::sites::folder_name(&crate::sites::pretty(s)));
+    }
+    None
+}
+
 /// Sorts one folder. Returns (from, to) for every file that was moved.
-fn sort_folder(root: &Path, desktop: bool, delay_secs: u64, o: &Options, keep: &[String]) -> Vec<(String, String)> {
+/// `base` is where type folders live; `telegram` = this is Telegram's folder: only files a
+/// source rule or "by site" claims are moved, the rest stays.
+fn sort_folder(root: &Path, base: &Path, desktop: bool, telegram: bool, delay_secs: u64, o: &Options, keep: &[String]) -> Vec<(String, String)> {
     let mut moves = Vec::new();
     if util::is_protected_path(root) && !is_user_root(root) || crate::fsops::is_reparse_path(root) {
         return moves;
     }
     let Ok(rd) = std::fs::read_dir(root) else { return moves };
     let me = std::env::current_exe().ok();
-    let base = target_base(root, desktop);
     let t = SystemTime::now();
     for entry in rd.flatten() {
         let path = entry.path();
@@ -327,7 +373,12 @@ fn sort_folder(root: &Path, desktop: bool, delay_secs: u64, o: &Options, keep: &
         if o.off.iter().any(|c| c == cat) {
             continue;
         }
-        let dir = custom_dir(o, cat).unwrap_or_else(|| pick_dir(&base, names(cat)));
+        let sub = source_folder(o, cat, &path, telegram);
+        if telegram && sub.is_none() {
+            continue;
+        }
+        let type_dir = custom_dir(o, cat).unwrap_or_else(|| pick_dir(base, names(cat)));
+        let dir = sub.map(|s| type_dir.join(s)).unwrap_or(type_dir);
         if std::fs::create_dir_all(&dir).is_err() || crate::fsops::is_reparse_path(&dir) {
             continue;
         }
@@ -363,12 +414,20 @@ fn run_pass(app: &AppHandle, data: &Path, force: bool) -> u32 {
     }
     let (dl, desk) = roots();
     let mut total = 0u32;
-    for (root, on, is_desk) in [(dl, s.options.downloads, false), (desk, s.options.desktop, true)] {
-        let Some(root) = root else { continue };
+    let tg = dl.as_deref().map(telegram_dir).filter(|p| p.is_dir() && !crate::fsops::is_reparse_path(p));
+    let tg_on = s.options.downloads && wants_telegram(&s.options);
+    // (folder to look in, where type folders go, on, desktop, telegram)
+    let passes = [
+        (dl.clone(), dl.clone(), s.options.downloads, false, false),
+        (desk.clone(), desk.as_deref().map(|d| target_base(d, true)), s.options.desktop, true, false),
+        (tg, dl.clone(), tg_on, false, true),
+    ];
+    for (root, base, on, is_desk, is_tg) in passes {
+        let (Some(root), Some(base)) = (root, base) else { continue };
         if !on {
             continue;
         }
-        let moves = sort_folder(&root, is_desk, delay, &s.options, &s.keep);
+        let moves = sort_folder(&root, &base, is_desk, is_tg, delay, &s.options, &s.keep);
         if moves.is_empty() {
             continue;
         }
@@ -424,7 +483,8 @@ pub fn undo_moves(data: &Path, moves: &[(String, String)]) -> Res<()> {
     let _g = LOCK.lock();
     let mut saved = load(data);
     let (dl, desk) = roots();
-    let allowed: Vec<PathBuf> = [dl, desk].into_iter().flatten().collect();
+    let tg = dl.as_deref().map(telegram_dir);
+    let allowed: Vec<PathBuf> = [dl, desk, tg].into_iter().flatten().collect();
     let mut failed = 0usize;
     for (from, to) in moves {
         let (from, to) = (PathBuf::from(from), PathBuf::from(to));
@@ -476,6 +536,25 @@ pub async fn autosort_set(app: AppHandle, options: Options) -> Res<SortState> {
             }
             o.off.retain(|c| CATS.contains(&c.as_str()));
             o.dirs.retain(|c, p| CATS.contains(&c.as_str()) && !p.trim().is_empty());
+            o.by_site.retain(|c| CATS.contains(&c.as_str()));
+            o.by_site.dedup();
+            // Rules: a real site key, a safe folder name (the site's name when left empty), no
+            // duplicates, at most 50 per type.
+            o.sources.retain(|c, _| CATS.contains(&c.as_str()));
+            for rules in o.sources.values_mut() {
+                let mut clean: Vec<SourceRule> = Vec::new();
+                for r in rules.drain(..) {
+                    let Some(site) = crate::sites::normalize(&r.site) else { continue };
+                    let folder = crate::sites::folder_name(&r.folder).or_else(|| crate::sites::folder_name(&crate::sites::pretty(&site)));
+                    if let Some(folder) = folder {
+                        if clean.len() < 50 && !clean.iter().any(|x| x.site == site) {
+                            clean.push(SourceRule { site, folder });
+                        }
+                    }
+                }
+                *rules = clean;
+            }
+            o.sources.retain(|_, r| !r.is_empty());
             // A newly chosen folder must be usable; one that was fine before and is gone now
             // (drive unplugged) stays saved and simply isn't used until it's back.
             for (c, p) in &o.dirs {
@@ -489,6 +568,64 @@ pub async fn autosort_set(app: AppHandle, options: Options) -> Res<SortState> {
         Ok(state_of(&data))
     })
     .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteSeen {
+    pub site: String,
+    pub name: String,
+    pub count: u32,
+}
+
+/// Sites the user's files came from (Downloads, its sub-folders one level deep, Telegram's
+/// folder), most frequent first: one-click suggestions for rules.
+#[tauri::command]
+pub async fn autosort_sites() -> Res<Vec<SiteSeen>> {
+    util::blocking(|| Ok(seen_sites())).await
+}
+
+fn seen_sites() -> Vec<SiteSeen> {
+    {
+        let Some(dl) = roots().0 else { return Vec::new() };
+        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut budget = 2000u32; // a huge Downloads folder must not stall the page
+        // Telegram first (it is one entry however many files), then Downloads and the type
+        // folders auto-sort made; the user's own folders inside Downloads are not its business.
+        let tg = telegram_dir(&dl);
+        let mut dirs = vec![tg.clone(), dl.clone()];
+        for cat in CATS {
+            let (ru, en) = names(cat);
+            dirs.extend([dl.join(ru), dl.join(en)]);
+        }
+        for dir in dirs {
+            let telegram = dir == tg;
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            if telegram {
+                let n = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).count() as u32;
+                if n > 0 {
+                    counts.insert(crate::sites::TELEGRAM.into(), n);
+                }
+                continue;
+            }
+            for e in rd.flatten() {
+                if budget == 0 {
+                    break;
+                }
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                budget -= 1;
+                if let Some(s) = crate::sites::of_file(&e.path()).into_iter().next() {
+                    *counts.entry(s).or_default() += 1;
+                }
+            }
+        }
+        let mut list: Vec<SiteSeen> = counts.into_iter().map(|(site, count)| SiteSeen { name: crate::sites::pretty(&site), site, count }).collect();
+        list.sort_by(|a, b| b.count.cmp(&a.count).then(a.site.cmp(&b.site)));
+        list.truncate(12);
+        list
+    }
 }
 
 /// "Sort now": ignores the delay (but still skips files younger than two minutes).
@@ -552,6 +689,42 @@ mod tests {
         assert!(n.ends_with(".jpg") && n.len() > 20, "{n}");
     }
 
+    /// Real Downloads, read only: cargo test --lib real_sites -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_sites() {
+        for s in seen_sites() {
+            println!("{} ({}) x{}", s.name, s.site, s.count);
+        }
+    }
+
+    #[test]
+    fn source_rules_pick_the_sub_folder() {
+        let p = std::env::temp_dir().join(format!("sm-src-{}.jpg", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let mut ads = p.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        std::fs::write(&ads, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://i.pinimg.com/a.jpg\r\n").unwrap();
+        let mut o = Options::default();
+        assert_eq!(source_folder(&o, "pictures", &p, false), None);
+        o.by_site.push("pictures".into());
+        assert_eq!(source_folder(&o, "pictures", &p, false).as_deref(), Some("Pinterest"));
+        o.sources.insert("pictures".into(), vec![SourceRule { site: "pinterest".into(), folder: "Пины".into() }]);
+        assert_eq!(source_folder(&o, "pictures", &p, false).as_deref(), Some("Пины"));
+        // A tampered settings file can't point outside the type folder.
+        o.sources.insert("pictures".into(), vec![SourceRule { site: "pinterest".into(), folder: "..".into() }]);
+        assert_eq!(source_folder(&o, "pictures", &p, false), None);
+        o.sources.insert("pictures".into(), vec![SourceRule { site: "pinterest".into(), folder: r"..\..\Windows".into() }]);
+        assert_eq!(source_folder(&o, "pictures", &p, false).as_deref(), Some(".. .. Windows"));
+        assert_eq!(source_folder(&o, "documents", &p, false), None);
+        // Telegram: by folder, and only when someone asks for it.
+        assert!(!wants_telegram(&Options::default()));
+        o.sources.insert("audio".into(), vec![SourceRule { site: "telegram".into(), folder: "Telegram".into() }]);
+        assert!(wants_telegram(&o));
+        assert_eq!(source_folder(&o, "audio", &p, true).as_deref(), Some("Telegram"));
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn sorts_a_folder_and_avoids_name_clashes() {
         let root = std::env::temp_dir().join(format!("sm-autosort-{}", std::process::id()));
@@ -566,7 +739,7 @@ mod tests {
         std::fs::write(docs.join("a.pdf"), b"old").unwrap();
 
         // The files were just created: a normal pass leaves them alone…
-        assert!(sort_folder(&root, false, 0, &Options::default(), &[]).is_empty());
+        assert!(sort_folder(&root, &root, false, false, 0, &Options::default(), &[]).is_empty());
         // …so test the move itself with the age check satisfied.
         let t = SystemTime::now() + Duration::from_secs(10 * 60);
         let mut moved = Vec::new();

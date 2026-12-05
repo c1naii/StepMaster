@@ -159,7 +159,17 @@ function programs(): ProgramInfo[] {
 let mockCancel = false;
 
 const autosort = {
-  options: { enabled: false, downloads: true, desktop: false, delay: 60, rename: true, off: [] as string[], dirs: {} as Record<string, string> },
+  options: {
+    enabled: false,
+    downloads: true,
+    desktop: false,
+    delay: 60,
+    rename: true,
+    off: [] as string[],
+    dirs: {} as Record<string, string>,
+    sources: {} as Record<string, { site: string; folder: string }[]>,
+    bySite: [] as string[],
+  },
   lastRun: 0,
   lastMoved: 0,
   totalMoved: 0,
@@ -475,8 +485,29 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   autosort_set: async (a) => {
     await sleep(150);
     if (mode() === "error") throw "Не удалось сохранить";
-    autosort.options = a.options as typeof autosort.options;
+    const o = a.options as typeof autosort.options;
+    // Like the backend: a site from a link, the site's name as the folder when left empty.
+    const PRETTY: Record<string, string> = { "pinterest.com": "Pinterest", "google.com": "Google", "youtube.com": "YouTube", telegram: "Telegram", "vk.com": "VK" };
+    for (const k of Object.keys(o.sources)) {
+      o.sources[k] = o.sources[k]
+        .map((r) => {
+          const site = r.site.trim().toLowerCase().replace(/^\w+:\/\//, "").replace(/^www\./, "").split(/[/?#]/)[0];
+          return { site, folder: r.folder.trim() || PRETTY[site] || site };
+        })
+        .filter((r, i, all) => /^[\p{L}\d.-]+$/u.test(r.site) && all.findIndex((x) => x.site === r.site) === i);
+    }
+    autosort.options = o;
     return { ...autosort };
+  },
+  autosort_sites: async () => {
+    await sleep(300);
+    if (mode() === "empty") return [];
+    return [
+      { site: "google.com", name: "Google", count: 242 },
+      { site: "pinterest.com", name: "Pinterest", count: 85 },
+      { site: "telegram", name: "Telegram", count: 31 },
+      { site: mode() === "worst" ? "very-long-subdomain-name.example-site-with-long-name.com" : "suno.com", name: "suno.com", count: 12 },
+    ];
   },
   autosort_run: async () => {
     await sleep(900);

@@ -1729,3 +1729,11 @@ html[data-motion="off"] .spin {
 .update-toast-bar span { display: block; height: 100%; background: var(--accent); transition: width 200ms ease; }
 .update-toast-error { margin-top: 8px; font-size: var(--fs-xs); color: var(--danger); }
 .update-toast-actions { margin-top: auto; padding-top: 12px; display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Auto-sort: "where it was downloaded from" rules under a type row */
+.src-panel { display: grid; gap: 14px; padding: 14px 20px 18px 20px; margin: 0 12px 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel); }
+.src-rules { display: grid; gap: 6px; }
+.src-rule { display: grid; grid-template-columns: minmax(80px, 160px) auto 1fr auto; align-items: center; gap: 10px; font-size: var(--fs-sm); }
+.chip-btn { height: 30px; padding: 0 12px; gap: 6px; cursor: pointer; color: var(--text); transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease; }
+.chip-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--hover, var(--panel)); }
+.chip-btn:disabled { opacity: 0.5; cursor: default; }
