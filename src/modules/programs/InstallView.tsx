@@ -129,7 +129,7 @@ export function InstallView({
   const calm = useCalm();
   const isAdmin = useStore((s) => s.app?.isAdmin ?? true);
   const wg = useAsync(api.wingetState);
-  // No winget: StepMaster installs it itself (once per view; "Retry" runs it again).
+  // Only install WinGet after an explicit click.
   const [setup, setSetup] = useState<{ busy: boolean; error: string | null; tried: boolean }>({ busy: false, error: null, tried: false });
   const runSetup = () => {
     setSetup({ busy: true, error: null, tried: true });
@@ -141,10 +141,6 @@ export function InstallView({
       })
       .catch((e) => setSetup({ busy: false, error: String(e?.message ?? e), tried: true }));
   };
-  useEffect(() => {
-    if (wg.data && !wg.data.available && !setup.tried) runSetup();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wg.data]);
   const [q, setQ] = useState("");
   const [picked, setPicked] = useSession("picked");
   const [progress, setProgress] = useSession("progress");
@@ -309,11 +305,11 @@ export function InstallView({
       <div className="notice warn">
         <AlertTriangle size={16} />
         <span style={{ flex: 1 }}>
-          {t.programs.iSetupFailed}
+          {setup.tried ? t.programs.iSetupFailed : t.programs.iNeedWinget}
           {setup.error ? ` ${setup.error}` : ""}
         </span>
         <button className="btn btn-secondary sm" onClick={runSetup}>
-          {t.programs.iRetry}
+          {setup.tried ? t.programs.iRetry : t.programs.iInstallWinget}
         </button>
         <button className="btn btn-ghost sm" onClick={() => api.openTool("appinstaller").catch(notify.err)}>
           {t.programs.iGetWinget}

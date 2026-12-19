@@ -95,6 +95,8 @@ export function JournalPage() {
       notify.ok(t.journal.undone);
     } catch (err) {
       notify.err(err);
+      // A partial undo keeps only the outstanding files in this entry.
+      await list.reload();
     } finally {
       setBusy(null);
     }

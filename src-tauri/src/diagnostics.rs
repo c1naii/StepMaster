@@ -1071,7 +1071,6 @@ pub struct FixResult {
 #[tauri::command]
 pub async fn diag_fix(app: AppHandle, fix: String, args: Vec<String>) -> Res<FixResult> {
     let data_dir = app.state::<AppState>().data_dir.clone();
-    let journal_dir = data_dir.clone();
     let fix_id = fix.clone();
     util::blocking(move || {
         use crate::journal::Undo;
@@ -1150,7 +1149,7 @@ pub async fn diag_fix(app: AppHandle, fix: String, args: Vec<String>) -> Res<Fix
                 for id in args.iter().take(50) {
                     crate::startup::set_enabled(id, false)?;
                     let name = id.rsplit('|').next().unwrap_or(id);
-                    crate::journal::add_at(&journal_dir, "startup_off", name, "", Some(Undo::Startup { id: id.clone(), enabled: true }));
+                    crate::journal::add(&app, "startup_off", name, "", Some(Undo::Startup { id: id.clone(), enabled: true }));
                 }
                 String::new()
             }
@@ -1162,7 +1161,7 @@ pub async fn diag_fix(app: AppHandle, fix: String, args: Vec<String>) -> Res<Fix
                     let name = crate::display::list().into_iter().find(|d| d.device.eq_ignore_ascii_case(device)).map(|d| d.name).unwrap_or_else(|| device.clone());
                     let prev = crate::display::set_rate(device, hz)?;
                     if prev != hz {
-                        crate::journal::add_at(&journal_dir, "refresh_rate", &name, &hz.to_string(), Some(Undo::Refresh { device: device.clone(), hz: prev }));
+                        crate::journal::add(&app, "refresh_rate", &name, &hz.to_string(), Some(Undo::Refresh { device: device.clone(), hz: prev }));
                     }
                 }
                 String::new()
@@ -1215,7 +1214,7 @@ pub async fn diag_fix(app: AppHandle, fix: String, args: Vec<String>) -> Res<Fix
             }
             _ => return Err(tr("Неизвестное исправление", "Unknown fix")),
         };
-        crate::journal::add_at(&journal_dir, "diag_fix", &fix_id, &note, undo);
+        crate::journal::add(&app, "diag_fix", &fix_id, &note, undo);
         Ok(FixResult { ok: true, note })
     })
     .await

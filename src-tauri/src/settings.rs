@@ -2,8 +2,12 @@
 use crate::util::{self, tr, Res};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -61,15 +65,31 @@ pub fn load(dir: &Path) -> Settings {
         .sanitized()
 }
 
-/// Atomic write: temp file + rename, so a crash never leaves a broken settings file.
+/// Writers use separate, exclusively created files beside the destination. Never truncate
+/// an existing temp file or remove the current JSON if flushing or replacing it fails.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Res<()> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("tmp");
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    for _ in 0..32 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{id}.tmp", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(tmp);
+            return Err(e.to_string());
+        }
+        return Ok(());
+    }
+    Err(tr("Не удалось создать временный файл", "Couldn't create a temporary file"))
 }
 
 const TASK_NAME: &str = "StepMaster";
@@ -86,15 +106,12 @@ pub fn apply_autostart(enabled: bool) -> Res<()> {
 
 /// Removes a scheduled task if it exists.
 pub fn delete_task(name: &str) -> Res<()> {
-    let (exists, _, _) = util::run_hidden("schtasks.exe", &["/Query", "/TN", name])?;
-    if !exists {
-        return Ok(());
-    }
-    let (ok, out, err) = util::run_hidden("schtasks.exe", &["/Delete", "/TN", name, "/F"])?;
-    if !ok {
-        return Err(if err.trim().is_empty() { out } else { err });
-    }
-    Ok(())
+    // schtasks /Query uses the same exit code for a missing task and a failed query.
+    util::ps(&format!(
+        r"Get-ScheduledTask -TaskPath '\' | Where-Object {{ $_.TaskName -eq {} }} | Unregister-ScheduledTask -Confirm:$false",
+        util::psq(name)
+    ))
+    .map(|_| ())
 }
 
 /// Registers a task that starts this exe elevated at the current user's logon, without a UAC
@@ -155,22 +172,97 @@ pub fn register_logon_task(name: &str, description: &str, args: &str, delay: &st
     .map(|_| ())
 }
 
-/// (Re)registers the global hotkey. Empty string = off.
+/// Registers the initial hotkey. Empty string = off.
 pub fn apply_hotkey(app: &AppHandle, hotkey: &str) -> Res<()> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+    replace_hotkey(app, "", hotkey)
+}
+
+fn replace_hotkey(app: &AppHandle, old: &str, new: &str) -> Res<()> {
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    if hotkey.trim().is_empty() {
+    let previous = old.parse::<Shortcut>().ok().filter(|s| gs.is_registered(*s));
+    let next = if new.trim().is_empty() {
+        None
+    } else {
+        Some(new.parse::<Shortcut>().map_err(|_| tr("Неверная горячая клавиша", "Invalid hotkey"))?)
+    };
+    // A malformed or occupied shortcut must never detach the working one.
+    if previous == next {
         return Ok(());
     }
-    let sc: Shortcut = hotkey
-        .parse()
-        .map_err(|_| tr("Неверная горячая клавиша", "Invalid hotkey"))?;
-    gs.register(sc).map_err(|e| {
-        tr(
-            "Сочетание занято другой программой",
-            "This shortcut is used by another app",
-        ) + &format!(" ({e})")
+    if let Some(sc) = next {
+        gs.register(sc).map_err(|e| {
+            tr("Сочетание занято другой программой", "This shortcut is used by another app") + &format!(" ({e})")
+        })?;
+    }
+    if let Some(sc) = previous {
+        if let Err(e) = gs.unregister(sc) {
+            let mut error = e.to_string();
+            if let Some(added) = next {
+                if let Err(rollback) = gs.unregister(added) {
+                    append_rollback_error(&mut error, rollback);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn append_rollback_error(error: &mut String, cause: impl std::fmt::Display) {
+    let message = tr("Не удалось вернуть прежние настройки", "Couldn't restore previous settings");
+    error.push_str(&format!("\n{message}: {cause}"));
+}
+
+// The startup repair and an interactive save must use the same snapshot and lock.
+// Never hold AppState.settings while calling a system utility or the Tauri main thread.
+static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub fn refresh_tasks(app: &AppHandle) {
+    if !util::is_admin() {
+        return;
+    }
+    let _guard = SAVE_LOCK.lock();
+    let settings = app.state::<AppState>().settings.read().clone();
+    if settings.autostart {
+        let _ = apply_autostart(true);
+    }
+    let _ = crate::notify::apply_task(settings.update_notify);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Hotkey,
+    Autostart,
+    Notifications,
+}
+
+fn save_changes(
+    old: &Settings,
+    new: &Settings,
+    mut apply: impl FnMut(Change, &Settings, &Settings) -> Res<()>,
+    persist: impl FnOnce() -> Res<()>,
+) -> Res<()> {
+    let mut applied = Vec::new();
+    let result = (|| {
+        for (changed, action) in [
+            (old.hotkey != new.hotkey, Change::Hotkey),
+            (old.autostart != new.autostart, Change::Autostart),
+            (old.update_notify != new.update_notify, Change::Notifications),
+        ] {
+            if changed {
+                apply(action, old, new)?;
+                applied.push(action);
+            }
+        }
+        persist()
+    })();
+    result.map_err(|mut error| {
+        for action in applied.into_iter().rev() {
+            if let Err(e) = apply(action, new, old) {
+                append_rollback_error(&mut error, e);
+            }
+        }
+        error
     })
 }
 
@@ -181,36 +273,145 @@ pub fn settings_get(state: State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 pub async fn settings_set(app: AppHandle, settings: Settings) -> Res<Settings> {
-    let state = app.state::<AppState>();
-    let new = settings.sanitized();
-    let old = state.settings.read().clone();
+    util::blocking(move || {
+        let _guard = SAVE_LOCK.lock();
+        let state = app.state::<AppState>();
+        let new = settings.sanitized();
+        let old = state.settings.read().clone();
+        save_changes(
+            &old,
+            &new,
+            |action, from, to| match action {
+                Change::Hotkey => replace_hotkey(&app, &from.hotkey, &to.hotkey),
+                Change::Autostart => apply_autostart(to.autostart),
+                Change::Notifications => crate::notify::apply_task(to.update_notify),
+            },
+            || write_json(&settings_path(&state.data_dir), &new),
+        )?;
+        *state.settings.write() = new.clone();
+        if new.language != old.language {
+            *util::LANG.write() = new.language.clone();
+            crate::tray::refresh_menu(&app);
+        }
+        let _ = app.emit("settings://changed", &new);
+        Ok(new)
+    })
+    .await
+}
 
-    // Hotkey first (cheap, may fail), then autostart. On any failure nothing is half-applied.
-    if new.hotkey != old.hotkey {
-        if let Err(e) = apply_hotkey(&app, &new.hotkey) {
-            let _ = apply_hotkey(&app, &old.hotkey);
-            return Err(e);
+#[cfg(test)]
+mod tests {
+    use super::Change::*;
+    use super::*;
+
+    fn changed() -> Settings {
+        Settings {
+            language: "en".into(),
+            autostart: true,
+            hotkey: "Ctrl+Alt+S".into(),
+            update_notify: false,
+            ..Settings::default()
         }
     }
-    if new.autostart != old.autostart {
-        let enable = new.autostart;
-        if let Err(e) = util::blocking(move || apply_autostart(enable)).await {
-            if new.hotkey != old.hotkey {
-                let _ = apply_hotkey(&app, &old.hotkey);
+
+    #[test]
+    fn failed_notification_restores_autostart_and_hotkey() {
+        let old = Settings::default();
+        let mut calls = Vec::new();
+        let error = save_changes(
+            &old,
+            &changed(),
+            |action, _, to| {
+                calls.push((action, to == &old));
+                if action == Notifications {
+                    return Err("notification failed".into());
+                }
+                Ok(())
+            },
+            || panic!("must not persist a failed change"),
+        ).unwrap_err();
+        assert_eq!(error, "notification failed");
+        assert_eq!(calls, [(Hotkey, false), (Autostart, false), (Notifications, false), (Autostart, true), (Hotkey, true)]);
+    }
+
+    #[test]
+    fn failed_write_compensates_every_change_even_if_one_undo_fails() {
+        let old = Settings::default();
+        let mut reverted = Vec::new();
+        let error = save_changes(
+            &old,
+            &changed(),
+            |action, from, to| {
+                if to == &old {
+                    assert_eq!(from, &changed());
+                    reverted.push(action);
+                    if action == Autostart {
+                        return Err("scheduler offline".into());
+                    }
+                }
+                Ok(())
+            },
+            || Err("disk full".into()),
+        ).unwrap_err();
+        assert!(error.contains("disk full") && error.contains("scheduler offline"));
+        assert_eq!(reverted, [Notifications, Autostart, Hotkey]);
+    }
+
+    #[test]
+    fn legacy_settings_use_defaults_and_language_only_never_touches_windows() {
+        let old: Settings = serde_json::from_str(r#"{"closeToTray":false}"#).unwrap();
+        assert!(!old.close_to_tray && old.update_notify);
+        let new = Settings { language: "de".into(), ..old.clone() };
+        let mut persisted = false;
+        save_changes(&old, &new, |_, _, _| panic!("unrelated change"), || {
+            persisted = true;
+            Ok(())
+        }).unwrap();
+        assert!(persisted);
+        let json = serde_json::to_value(&new).unwrap();
+        assert_eq!(json["updateNotify"], true);
+        assert_eq!(json["closeToTray"], false);
+    }
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("StepMaster-settings-{}-{:?}", std::process::id(), std::thread::current().id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_replace_keeps_old_file_and_cleans_up_own_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir();
+        let path = settings_path(&dir);
+        let unrelated = path.with_extension("tmp");
+        fs::write(&unrelated, b"keep").unwrap();
+        write_json(&path, &Settings::default()).unwrap();
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(write_json(&path, &changed()).is_err());
+        drop(locked);
+        assert_eq!(load(&dir), Settings::default());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        write_json(&path, &changed()).unwrap();
+        assert_eq!(load(&dir), changed());
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_publish_complete_json() {
+        let dir = test_dir();
+        let path = settings_path(&dir);
+        std::thread::scope(|scope| {
+            let path = &path;
+            for i in 0..8 {
+                scope.spawn(move || write_json(path, &vec![i; 1024]).unwrap());
             }
-            return Err(e);
-        }
+        });
+        let values: Vec<i32> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(values, vec![values[0]; 1024]);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
-    if new.update_notify != old.update_notify {
-        let enable = new.update_notify;
-        util::blocking(move || crate::notify::apply_task(enable)).await?;
-    }
-    if new.language != old.language {
-        *util::LANG.write() = new.language.clone();
-        crate::tray::refresh_menu(&app);
-    }
-    write_json(&settings_path(&state.data_dir), &new)?;
-    *state.settings.write() = new.clone();
-    let _ = app.emit("settings://changed", &new);
-    Ok(new)
 }

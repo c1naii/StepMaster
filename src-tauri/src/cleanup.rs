@@ -344,7 +344,7 @@ pub async fn cleanup_run(app: AppHandle, ids: Vec<String>) -> Res<CleanResult> {
         let stopped = crate::ops::cancelled(crate::ops::Op::Cleanup);
         if total.freed > 0 {
             add_history(&data_dir, total.freed);
-            crate::journal::add_at(&data_dir, "cleanup", "", &total.freed.to_string(), None);
+            crate::journal::add(&app, "cleanup", "", &total.freed.to_string(), None);
         }
         Ok(CleanResult {
             stopped, freed: total.freed, deleted: total.deleted, skipped: total.skipped, per_category: per })

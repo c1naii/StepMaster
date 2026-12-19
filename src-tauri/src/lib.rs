@@ -51,6 +51,27 @@ pub struct AppState {
 
 pub use tools::wait_for_pid;
 
+/// The main app can also be opened while the sign-in update check is still running.
+fn start_services(handle: &tauri::AppHandle, at_login: bool) {
+    if let Err(e) = tray::create(handle) {
+        eprintln!("tray: {e}");
+    }
+    wallpaper::start(handle.clone(), at_login);
+    autosort::start(handle.clone());
+    let hotkey = handle.state::<AppState>().settings.read().hotkey.clone();
+    if let Err(e) = settings::apply_hotkey(handle, &hotkey) {
+        eprintln!("hotkey: {e}");
+    }
+    let task_handle = handle.clone();
+    std::thread::spawn(move || {
+        updater::cleanup_old();
+        installer::refresh_registered_version();
+        if util::is_admin() {
+            settings::refresh_tasks(&task_handle);
+        }
+    });
+}
+
 pub fn run() {
     let autostart_launch = std::env::args().any(|a| a == "--autostart");
     // Started by the logon task only to look for an update (see notify.rs).
@@ -70,7 +91,7 @@ pub fn run() {
             }
             // Opened by the user while only the update check was running: become the normal app.
             if notify::CHECK_ONLY.swap(false, Ordering::SeqCst) {
-                let _ = tray::create(app);
+                start_services(app, false);
                 app.state::<AppState>().start_hidden.store(false, Ordering::SeqCst);
             }
             tools::show_main(app);
@@ -99,8 +120,6 @@ pub fn run() {
             *util::LANG.write() = s.language.clone();
             let start_hidden = (autostart_launch && s.start_minimized) || check_launch;
             let update_notify = s.update_notify;
-            let hotkey = s.hotkey.clone();
-            let autostart = s.autostart;
 
             let mut sys = System::new();
             sys.refresh_cpu_usage();
@@ -139,31 +158,7 @@ pub fn run() {
                 if autostart_launch && update_notify {
                     notify::spawn_check(handle.clone(), 20);
                 }
-                if let Err(e) = tray::create(&handle) {
-                    eprintln!("tray: {e}");
-                }
-                wallpaper::start(handle.clone(), autostart_launch);
-                autosort::start(handle.clone());
-                if let Err(e) = settings::apply_hotkey(&handle, &hotkey) {
-                    eprintln!("hotkey: {e}");
-                }
-                // Background housekeeping: remove the old exe after an update, keep the
-                // autostart task pointing at the current exe and the installed version current.
-                std::thread::spawn(move || {
-                    updater::cleanup_old();
-                    installer::refresh_registered_version();
-                    if autostart && util::is_admin() {
-                        let _ = settings::apply_autostart(true);
-                    }
-                    // The logon update check follows the setting (also keeps its exe path current).
-                    if util::is_admin() {
-                        let _ = notify::apply_task(update_notify);
-                    }
-                    // First run on a PC without winget: put it in now, so "Install" just works.
-                    if util::is_admin() {
-                        let _ = winget::ensure_winget();
-                    }
-                });
+                start_services(&handle, autostart_launch);
             }
 
             // Safety net: show the window even if the UI never reports ready.
@@ -221,6 +216,8 @@ pub fn run() {
             winget::winget_search,
             wallpaper::wallpaper_state,
             wallpaper::wallpaper_set,
+            wallpaper::wallpaper_color,
+            wallpaper::wallpaper_folder,
             wallpaper::wallpaper_view,
             wallpaper::wallpaper_next,
             wallpaper::wallpaper_options,

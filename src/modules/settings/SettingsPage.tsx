@@ -22,6 +22,7 @@ export function SettingsPage() {
   // Quick clicks (RU→EN→RU) send several saves: only the latest answer is applied.
   const seq = useRef(0);
   const save = async (patch: Partial<Settings>) => {
+    if (saving) return;
     const my = ++seq.current;
     const prev = settings;
     const next = { ...settings, ...patch };
@@ -67,6 +68,7 @@ export function SettingsPage() {
           <select
             className="select"
             style={{ minWidth: 190 }}
+            disabled={saving}
             value={settings.language}
             aria-label={t.settings.language}
             onChange={(e) => void save({ language: e.target.value as Lang })}

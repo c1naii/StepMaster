@@ -66,6 +66,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     const offs: (() => void)[] = [];
+    offs.push(subscribe<string>("journal://error", (e) => notify.err(e)));
     offs.push(subscribe("palette://open", () => setPalette(true)));
     offs.push(
       subscribe<string>("app://navigate", (id) => {

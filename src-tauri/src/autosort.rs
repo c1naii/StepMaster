@@ -9,15 +9,17 @@ use crate::util::{self, tr, Res, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::AppState;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::os::windows::fs::MetadataExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-/// A file younger than this is never touched, even by "Sort now" (a download may be finishing).
+/// The background loop never touches younger files. Manual runs still exclude active writers.
 const MIN_AGE: u64 = 120;
 /// Delays the user can pick, in minutes.
 const DELAYS: [u32; 4] = [0, 60, 1440, 10080];
@@ -27,6 +29,7 @@ const MAX_MOVES_PER_ENTRY: usize = 2000;
 
 /// Serializes the background loop, "Sort now" and option changes.
 static LOCK: Mutex<()> = Mutex::new(());
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -81,7 +84,8 @@ struct Saved {
 }
 
 fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    let s = p.to_string_lossy().replace('/', "\\");
+    s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase()
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -96,6 +100,10 @@ pub struct SortState {
     pub desktop_path: String,
     /// Type -> its Windows folder (Изображения…), for the four types that have one.
     pub win_dirs: BTreeMap<String, String>,
+    /// Explicitly chosen folders which are currently unavailable. Never silently reroute these.
+    pub unavailable_dirs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 fn now() -> u64 {
@@ -106,12 +114,24 @@ fn file(data: &Path) -> PathBuf {
     data.join("autosort.json")
 }
 
-fn load(data: &Path) -> Saved {
-    let mut s: Saved = std::fs::read_to_string(file(data)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+fn load(data: &Path) -> Res<Saved> {
+    let mut s: Saved = match std::fs::read_to_string(file(data)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| tr(
+            "Не удалось прочитать настройки сортировки. Файл оставлен без изменений.",
+            "Cannot read the sorting settings. The file was left unchanged.",
+        ))?,
+        Err(e) if e.kind() == ErrorKind::NotFound => Saved::default(),
+        Err(e) => return Err(e.to_string()),
+    };
     if !DELAYS.contains(&s.options.delay) {
         s.options.delay = 0;
     }
-    s
+    Ok(s)
+}
+
+fn save(data: &Path, s: &Saved) -> Res<()> {
+    write_json(&file(data), s)
+        .map_err(|e| format!("{} {e}", tr("Не удалось сохранить настройки сортировки.", "Could not save the sorting settings.")))
 }
 
 fn roots() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -241,11 +261,11 @@ fn target_base(root: &Path, desktop: bool) -> PathBuf {
 }
 
 /// What to do with one top-level entry: Some(category) = move it there, None = leave it.
-fn decide(name: &str, attrs: u32, is_file: bool, age: u64, delay_secs: u64, desktop: bool) -> Option<&'static str> {
+fn decide(name: &str, attrs: u32, is_file: bool, age: u64, delay_secs: u64, manual: bool) -> Option<&'static str> {
     if !is_file || attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return None;
     }
-    if age < MIN_AGE.max(delay_secs) {
+    if !manual && age < MIN_AGE.max(delay_secs) {
         return None;
     }
     let lower = name.to_lowercase();
@@ -261,21 +281,24 @@ fn decide(name: &str, attrs: u32, is_file: bool, age: u64, delay_secs: u64, desk
     if cat == "partial" {
         return None;
     }
-    let _ = desktop;
     Some(cat)
 }
 
 /// "name.ext" → "name (2).ext", "name (3).ext"… until the name is free.
-fn free_name(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+fn free_name(dir: &Path, name: &str, reserved: &mut HashSet<String>) -> Option<PathBuf> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
     };
-    (2..10_000).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap_or(first)
+    for i in 1..=10_000 {
+        let p = if i == 1 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
+        let k = key(&p);
+        if !reserved.contains(&k) && matches!(std::fs::symlink_metadata(&p), Err(e) if e.kind() == ErrorKind::NotFound) {
+            reserved.insert(k);
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn age_of(md: &std::fs::Metadata, now: SystemTime) -> u64 {
@@ -285,63 +308,98 @@ fn age_of(md: &std::fs::Metadata, now: SystemTime) -> u64 {
     newest.and_then(|t| now.duration_since(t).ok()).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The user's own folder for a type, if it is still usable.
-/// The Windows folder for a type (where the user moved it, if they did), when it is usable.
-fn windows_dir(cat: &str) -> Option<PathBuf> {
-    let (value, fallback) = match cat {
-        "pictures" => ("My Pictures", "Pictures"),
-        "videos" => ("My Video", "Videos"),
-        "audio" => ("My Music", "Music"),
-        "documents" => ("Personal", "Documents"),
-        _ => return None,
-    };
-    known_folder(value, fallback).filter(|p| valid_target(p).is_ok())
+const MEDIA: [(&str, &str, &str); 4] = [
+    ("pictures", "My Pictures", "Pictures"),
+    ("videos", "My Video", "Videos"),
+    ("audio", "My Music", "Music"),
+    ("documents", "Personal", "Documents"),
+];
+
+/// The protected-path rule guards the roots of these folders against deletion as well.
+/// The exception here is only for the exact default folder in its intended role. A redirected
+/// registry value pointing to a different protected folder never gains the exception.
+fn profile_folder(p: &Path, name: &str) -> bool {
+    util::env_path("USERPROFILE").is_some_and(|home| key(&home.join(name)) == key(p))
 }
 
-/// Where a type goes: the user's own folder, else the Windows folder (if that option is on),
-/// else a sub-folder next to the file (Downloads\Архивы).
-fn type_dir(o: &Options, cat: &str, base: &Path) -> PathBuf {
-    custom_dir(o, cat)
-        .or_else(|| if o.windows_folders { windows_dir(cat) } else { None })
-        .unwrap_or_else(|| pick_dir(base, names(cat)))
+/// No UNC, device paths, junctions, parent traversals or short-name aliases of protected paths.
+fn real_dir(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    p.is_absolute()
+        && matches!(p.components().next(), Some(Component::Prefix(c)) if matches!(c.kind(), Prefix::Disk(_)))
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+        && p.ancestors().all(|d| !crate::fsops::is_reparse_path(d))
+        && p.is_dir()
+        && std::fs::canonicalize(p).is_ok_and(|real| key(&real) == key(p))
 }
 
-fn custom_dir(o: &Options, cat: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(o.dirs.get(cat)?);
-    valid_target(&p).ok().map(|_| p)
+fn safe_source(p: &Path) -> bool {
+    real_dir(p) && (!util::is_protected_path(p) || profile_folder(p, "Downloads") || profile_folder(p, "Desktop"))
 }
 
-/// A folder files may be sorted into: exists, is a real folder, not a system place, and not
-/// Downloads / Desktop themselves (files would be "sorted" into the same place every minute).
 fn valid_target(p: &Path) -> Res<()> {
-    let bad = || tr("Эту папку выбрать нельзя", "This folder can't be used");
-    if !p.is_absolute() || !p.is_dir() || util::is_protected_path(p) || crate::fsops::is_reparse_path(p) {
-        return Err(bad());
+    let media_root = || MEDIA.iter().any(|(_, value, name)| {
+        profile_folder(p, name) && known_folder(value, name).is_some_and(|d| key(&d) == key(p))
+    });
+    if !real_dir(p) || (util::is_protected_path(p) && !media_root()) {
+        return Err(tr("Эту папку выбрать нельзя", "This folder can't be used"));
     }
     let (dl, desk) = roots();
-    if [dl, desk].into_iter().flatten().any(|r| r == p) {
-        return Err(tr("Выберите другую папку, а не саму «Загрузки» или рабочий стол", "Pick a folder other than Downloads or the Desktop itself"));
+    let tg = dl.as_deref().map(telegram_dir);
+    if [dl, desk, tg].into_iter().flatten().any(|r| key(&r) == key(p)) {
+        return Err(tr("Выберите папку за пределами корня сортировки", "Choose a different folder from the sorting source"));
     }
     Ok(())
 }
 
-/// Move = rename on the same drive; to another drive, copy then remove the original.
+fn windows_dir(cat: &str) -> Option<PathBuf> {
+    let (_, value, name) = MEDIA.iter().find(|(c, _, _)| *c == cat)?;
+    known_folder(value, name).filter(|p| valid_target(p).is_ok())
+}
+
+/// Explicit paths take precedence even when their drive is offline. Only automatically
+/// generated subfolders may be created, one checked path component at a time.
+fn type_dir(o: &Options, cat: &str, base: &Path) -> Option<PathBuf> {
+    if let Some(custom) = o.dirs.get(cat) {
+        let p = PathBuf::from(custom);
+        return valid_target(&p).ok().map(|_| p);
+    }
+    if o.windows_folders {
+        if let Some(p) = windows_dir(cat) {
+            return Some(p);
+        }
+    }
+    Some(pick_dir(base, names(cat)))
+}
+
+fn ensure_subdir(p: &Path) -> bool {
+    if !p.exists() && p.parent().is_some_and(real_dir) {
+        let _ = std::fs::create_dir(p);
+    }
+    valid_target(p).is_ok()
+}
+
+/// Never replace an existing file, even if it appeared after planning. Keep a read handle
+/// that denies shared writes until the Windows move completes (including cross-volume copies).
 fn move_file(from: &Path, to: &Path) -> bool {
-    if std::fs::rename(from, to).is_ok() {
-        return true;
-    }
-    if from.parent().and_then(|p| p.components().next()) == to.parent().and_then(|p| p.components().next()) {
-        return false; // same drive: rename failed because the file is open — try next time
-    }
-    if std::fs::copy(from, to).is_err() {
-        let _ = std::fs::remove_file(to);
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
+    };
+    if !from.parent().is_some_and(real_dir) || !to.parent().is_some_and(real_dir)
+        || util::is_protected_path(from) || util::is_protected_path(to) {
         return false;
     }
-    if std::fs::remove_file(from).is_err() {
-        let _ = std::fs::remove_file(to);
+    let Ok(guard) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(from) else { return false };
+    if !guard.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) {
         return false;
     }
-    true
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(from), wide(to));
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) } != 0;
+    drop(guard);
+    // MoveFileEx can report a successful copy when Windows could not remove the original.
+    ok && (from.components().next() == to.components().next() || !from.exists())
 }
 
 /// Telegram Desktop saves into its own folder inside Downloads and leaves no address on files.
@@ -376,12 +434,14 @@ fn source_folder(o: &Options, cat: &str, path: &Path, telegram: bool) -> Option<
     None
 }
 
-/// Sorts one folder. Returns (from, to) for every file that was moved.
+/// Plan one folder without moving files until the journal is durable.
 /// `base` is where type folders live; `telegram` = this is Telegram's folder: only files a
 /// source rule or "by site" claims are moved, the rest stays.
-fn sort_folder(root: &Path, base: &Path, desktop: bool, telegram: bool, delay_secs: u64, o: &Options, keep: &[String]) -> Vec<(String, String)> {
+fn sort_folder(root: &Path, base: &Path, manual: bool, telegram: bool, delay_secs: u64, o: &Options, keep: &[String]) -> Vec<(String, String)> {
     let mut moves = Vec::new();
-    if util::is_protected_path(root) && !is_user_root(root) || crate::fsops::is_reparse_path(root) {
+    let mut reserved = HashSet::new();
+    let mut dirs = BTreeMap::new();
+    if !safe_source(root) {
         return moves;
     }
     let Ok(rd) = std::fs::read_dir(root) else { return moves };
@@ -394,7 +454,7 @@ fn sort_folder(root: &Path, base: &Path, desktop: bool, telegram: bool, delay_se
         }
         let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(cat) = decide(&name, md.file_attributes(), md.is_file(), age_of(&md, t), delay_secs, desktop) else { continue };
+        let Some(cat) = decide(&name, md.file_attributes(), md.is_file(), age_of(&md, t), delay_secs, manual) else { continue };
         if o.off.iter().any(|c| c == cat) {
             continue;
         }
@@ -402,80 +462,96 @@ fn sort_folder(root: &Path, base: &Path, desktop: bool, telegram: bool, delay_se
         if telegram && sub.is_none() {
             continue;
         }
-        let type_dir = type_dir(o, cat, base);
-        let dir = sub.map(|s| type_dir.join(s)).unwrap_or(type_dir);
-        if std::fs::create_dir_all(&dir).is_err() || crate::fsops::is_reparse_path(&dir) {
-            continue;
-        }
+        // Validate once per type instead of reading the same registry values for each file.
+        let Some(dir) = dirs.entry(cat).or_insert_with(|| {
+            let dir = type_dir(o, cat, base)?;
+            if dir.parent() == Some(base) && !base.exists() && !ensure_subdir(base) { return None; }
+            ensure_subdir(&dir).then_some(dir)
+        }).as_ref() else { continue };
+        let subdir = sub.map(|s| dir.join(s));
+        if subdir.as_deref().is_some_and(|p| !ensure_subdir(p)) { continue; }
+        let dir = subdir.as_ref().unwrap_or(dir);
         let when = md.created().or_else(|_| md.modified()).unwrap_or(t);
-        let to = free_name(&dir, &new_name(&name, cat, o.rename, when));
-        if move_file(&path, &to) {
+        if let Some(to) = free_name(dir, &new_name(&name, cat, o.rename, when), &mut reserved) {
             moves.push((path.to_string_lossy().to_string(), to.to_string_lossy().to_string()));
         }
     }
     moves
 }
 
-/// Downloads and Desktop sit inside the user profile, which is_protected_path guards as a whole
-/// only at its root; this just makes the intent explicit.
-fn is_user_root(p: &Path) -> bool {
-    let (d, s) = roots();
-    d.as_deref() == Some(p) || s.as_deref() == Some(p)
-}
-
 /// One pass over the folders the options ask for; journals and reports what moved.
-fn run_pass(app: &AppHandle, data: &Path, force: bool) -> u32 {
-    let _g = LOCK.lock();
-    let mut s = load(data);
+fn sort_pass(data: &Path, force: bool) -> Res<u32> {
+    let mut s = load(data)?;
     if !force && !s.options.enabled {
-        return 0;
+        return Ok(0);
     }
     let delay = if force { 0 } else { u64::from(s.options.delay) * 60 };
     // A put-back file that was since moved, renamed or deleted no longer needs keeping.
     let before = s.keep.len();
     s.keep.retain(|p| Path::new(p).exists());
     if s.keep.len() != before {
-        let _ = write_json(&file(data), &s);
+        save(data, &s)?;
     }
     let (dl, desk) = roots();
     let mut total = 0u32;
+    let mut skipped = 0usize;
     let tg = dl.as_deref().map(telegram_dir).filter(|p| p.is_dir() && !crate::fsops::is_reparse_path(p));
     let tg_on = s.options.downloads && wants_telegram(&s.options);
-    // (folder to look in, where type folders go, on, desktop, telegram)
+    // (folder to look in, where type folders go, on, telegram)
     let passes = [
-        (dl.clone(), dl.clone(), s.options.downloads, false, false),
-        (desk.clone(), desk.as_deref().map(|d| target_base(d, true)), s.options.desktop, true, false),
-        (tg, dl.clone(), tg_on, false, true),
+        (dl.clone(), dl.clone(), s.options.downloads, false),
+        (desk.clone(), desk.as_deref().map(|d| target_base(d, true)), s.options.desktop, false),
+        (tg, dl.clone(), tg_on, true),
     ];
-    for (root, base, on, is_desk, is_tg) in passes {
-        let (Some(root), Some(base)) = (root, base) else { continue };
-        if !on {
-            continue;
+    for (root, base, on, is_tg) in passes {
+        if !on || (is_tg && root.is_none()) { continue; }
+        let (Some(root), Some(base)) = (root, base) else {
+            return Err(tr("Исходная папка недоступна", "Source folder unavailable"));
+        };
+        if !safe_source(&root) {
+            return Err(tr("Проверьте доступ к исходной папке", "Check access to the source folder"));
         }
-        let moves = sort_folder(&root, &base, is_desk, is_tg, delay, &s.options, &s.keep);
+        let moves = sort_folder(&root, &base, force, is_tg, delay, &s.options, &s.keep);
         if moves.is_empty() {
             continue;
         }
-        total += moves.len() as u32;
-        journal::add_moves(app, "autosort", &root.to_string_lossy(), moves, MERGE_WINDOW, MAX_MOVES_PER_ENTRY);
+        let planned = moves.len();
+        let count = journal::sort_at(data, &root.to_string_lossy(), moves, MERGE_WINDOW, MAX_MOVES_PER_ENTRY, move_file)?;
+        total += count as u32;
+        skipped += planned - count;
     }
     if total > 0 || force {
         s.last_run = now();
         s.last_moved = total;
         s.total_moved += u64::from(total);
-        let _ = write_json(&file(data), &s);
+        save(data, &s)?;
     }
-    if total > 0 {
-        let _ = app.emit("autosort://changed", ());
+    if force && skipped > 0 {
+        return Err(tr(&format!("Перемещено: {total}. Заняты или недоступны: {skipped}."),
+                      &format!("Moved: {total}. Busy or unavailable: {skipped}.")));
     }
-    total
+    Ok(total)
 }
 
-fn state_of(data: &Path) -> SortState {
-    let s = load(data);
+fn run_pass(app: &AppHandle, data: &Path, force: bool) -> Res<u32> {
+    let _g = LOCK.lock();
+    let result = sort_pass(data, force);
+    let mut last = LAST_ERROR.lock();
+    let error = result.as_ref().err().cloned();
+    if result.as_ref().is_ok_and(|n| *n > 0) || *last != error {
+        *last = error;
+        let _ = app.emit("autosort://changed", ());
+    }
+    result
+}
+
+fn state_of(data: &Path) -> Res<SortState> {
+    let s = load(data)?;
     let (dl, desk) = roots();
     let p = |o: Option<PathBuf>| o.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    SortState {
+    Ok(SortState {
+        unavailable_dirs: s.options.dirs.iter().filter(|(cat, dir)| !s.options.off.contains(cat) && valid_target(Path::new(dir)).is_err()).map(|(c, _)| c.clone()).collect(),
+        last_error: LAST_ERROR.lock().clone(),
         options: s.options,
         last_run: s.last_run,
         last_moved: s.last_moved,
@@ -483,7 +559,7 @@ fn state_of(data: &Path) -> SortState {
         downloads_path: p(dl),
         desktop_path: p(desk),
         win_dirs: CATS.iter().filter_map(|c| windows_dir(c).map(|d| (c.to_string(), d.to_string_lossy().to_string()))).collect(),
-    }
+    })
 }
 
 fn data_of(app: &AppHandle) -> PathBuf {
@@ -496,7 +572,7 @@ pub fn start(app: AppHandle) {
         std::thread::sleep(Duration::from_secs(15));
         let data = data_of(&app);
         loop {
-            run_pass(&app, &data, false);
+            let _ = run_pass(&app, &data, false);
             std::thread::sleep(Duration::from_secs(60));
         }
     });
@@ -505,48 +581,39 @@ pub fn start(app: AppHandle) {
 /// "Put back": each file returns to its old place (a free name if that one is taken now).
 /// The file must start in Downloads / Desktop; it is then remembered, so the next pass
 /// doesn't sort it away again.
-pub fn undo_moves(data: &Path, moves: &[(String, String)]) -> Res<()> {
+pub fn undo_moves(data: &Path, id: u64) -> Res<Vec<journal::Entry>> {
     let _g = LOCK.lock();
-    let mut saved = load(data);
     let (dl, desk) = roots();
     let tg = dl.as_deref().map(telegram_dir);
-    let allowed: Vec<PathBuf> = [dl, desk, tg].into_iter().flatten().collect();
-    let mut failed = 0usize;
-    for (from, to) in moves {
-        let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-        // A file goes back only into Downloads / Desktop, and only a real file is taken.
-        let ok_paths = from.parent().is_some_and(|p| allowed.iter().any(|r| r == p))
-            && to.is_absolute()
-            && !util::is_protected_path(&to)
-            && !crate::fsops::is_reparse_path(&to)
-            && std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_file());
-        if !ok_paths {
-            failed += 1;
-            continue;
+    let allowed: Vec<PathBuf> = [dl, desk, tg].into_iter().flatten().filter(|d| safe_source(d)).collect();
+    restore_files(data, id, &allowed)
+}
+
+fn restore_files(data: &Path, id: u64, allowed: &[PathBuf]) -> Res<Vec<journal::Entry>> {
+    let mut saved = load(data)?;
+    journal::restore_at(data, id, |moves| {
+        let mut reserved = HashSet::new();
+        let mut plan = Vec::new();
+        for (original, current) in moves {
+            let from = Path::new(original);
+            let Some(dir) = from.parent().filter(|p| allowed.iter().any(|r| r == p)) else { continue };
+            let Some(name) = from.file_name() else { continue };
+            if !Path::new(current).is_file() { continue; }
+            if let Some(dest) = free_name(dir, &name.to_string_lossy(), &mut reserved) {
+                saved.keep.push(key(&dest));
+                plan.push((current.clone(), dest.to_string_lossy().into_owned()));
+            }
         }
-        let (Some(dir), Some(name)) = (from.parent(), from.file_name()) else {
-            failed += 1;
-            continue;
-        };
-        let dest = free_name(dir, &name.to_string_lossy());
-        if move_file(&to, &dest) {
-            saved.keep.push(key(&dest));
-        } else {
-            failed += 1;
-        }
-    }
-    let _ = write_json(&file(data), &saved);
-    if failed == moves.len() && failed > 0 {
-        return Err(tr("Файлы уже перемещены или удалены", "The files were already moved or deleted"));
-    }
-    Ok(())
+        save(data, &saved)?;
+        Ok(plan)
+    }, move_file)
 }
 
 // ---------- commands ----------
 
 #[tauri::command]
 pub async fn autosort_get(app: AppHandle) -> Res<SortState> {
-    util::blocking(move || Ok(state_of(&data_of(&app)))).await
+    util::blocking(move || state_of(&data_of(&app))).await
 }
 
 #[tauri::command]
@@ -555,7 +622,7 @@ pub async fn autosort_set(app: AppHandle, options: Options) -> Res<SortState> {
         let data = data_of(&app);
         {
             let _g = LOCK.lock();
-            let mut s = load(&data);
+            let mut s = load(&data)?;
             let mut o = options;
             if !DELAYS.contains(&o.delay) {
                 o.delay = 0;
@@ -589,9 +656,9 @@ pub async fn autosort_set(app: AppHandle, options: Options) -> Res<SortState> {
                 }
             }
             s.options = o;
-            write_json(&file(&data), &s)?;
+            save(&data, &s)?;
         }
-        Ok(state_of(&data))
+        state_of(&data)
     })
     .await
 }
@@ -659,8 +726,8 @@ fn seen_sites() -> Vec<SiteSeen> {
 pub async fn autosort_run(app: AppHandle) -> Res<SortState> {
     util::blocking(move || {
         let data = data_of(&app);
-        run_pass(&app, &data, true);
-        Ok(state_of(&data))
+        run_pass(&app, &data, true)?;
+        state_of(&data)
     })
     .await
 }
@@ -759,13 +826,36 @@ mod tests {
         assert!(o.windows_folders && o.delay == 0);
         let base = std::env::temp_dir();
         // Archives stay next to the file even with the option on.
-        assert!(type_dir(&o, "archives", &base).starts_with(&base));
+        assert!(type_dir(&o, "archives", &base).unwrap().starts_with(&base));
         // On a normal PC Pictures exists: pictures go there, not into the temp base.
-        if let Some(pics) = windows_dir("pictures") {
-            assert_eq!(type_dir(&o, "pictures", &base), pics);
+        for (cat, value, name) in MEDIA {
+            if let Some(path) = known_folder(value, name).filter(|p| real_dir(p) && profile_folder(p, name)) {
+                assert_eq!(windows_dir(cat), Some(path.clone()));
+                assert_eq!(type_dir(&o, cat, &base), Some(path));
+            }
         }
         let off = Options { windows_folders: false, ..Options::default() };
-        assert!(type_dir(&off, "pictures", &base).starts_with(&base));
+        assert!(type_dir(&off, "pictures", &base).unwrap().starts_with(&base));
+    }
+
+    #[test]
+    fn busy_files_and_offline_destinations_stay_put() {
+        let root = std::env::temp_dir().join(format!("sm-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("active.zip");
+        let dst = root.join("target.zip");
+        let writer = std::fs::File::create(&src).unwrap();
+        assert!(!move_file(&src, &dst));
+        drop(writer);
+        std::fs::write(&dst, b"existing").unwrap();
+        assert!(!move_file(&src, &dst));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        let mut o = Options::default();
+        o.dirs.insert("archives".into(), root.join("offline").to_string_lossy().into());
+        assert!(type_dir(&o, "archives", &root).is_none());
+        assert!(sort_folder(&root, &root, true, false, 0, &o, &[]).is_empty());
+        assert!(src.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -783,26 +873,25 @@ mod tests {
 
         // The files were just created: a normal pass leaves them alone…
         assert!(sort_folder(&root, &root, false, false, 0, &Options::default(), &[]).is_empty());
-        // …so test the move itself with the age check satisfied.
-        let t = SystemTime::now() + Duration::from_secs(10 * 60);
-        let mut moved = Vec::new();
-        for e in std::fs::read_dir(&root).unwrap().flatten() {
-            let md = std::fs::symlink_metadata(e.path()).unwrap();
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(cat) = decide(&name, md.file_attributes(), md.is_file(), age_of(&md, t), 0, false) {
-                let dir = pick_dir(&root, names(cat));
-                std::fs::create_dir_all(&dir).unwrap();
-                let to = free_name(&dir, &name);
-                std::fs::rename(e.path(), &to).unwrap();
-                moved.push(to);
-            }
-        }
+        let options = Options { windows_folders: false, ..Options::default() };
+        let moved = sort_folder(&root, &root, true, false, 0, &options, &[]);
+        let n = journal::sort_at(&root, "downloads", moved.clone(), 60, 2000, move_file).unwrap();
+        assert_eq!(n, 2);
         assert_eq!(moved.len(), 2);
         assert_eq!(std::fs::read(docs.join("a.pdf")).unwrap(), b"old");
         assert!(docs.join("a (2).pdf").is_file());
         assert!(root.join("c.lnk").is_file());
         assert!(root.join("d.zip.crdownload").is_file());
         assert!(root.join("keep").is_dir());
+        let lost = Path::new(&moved[0].1);
+        let parked = root.join("keep/parked");
+        std::fs::rename(lost, &parked).unwrap();
+        assert!(restore_files(&root, 1, std::slice::from_ref(&root)).is_err());
+        assert!(Path::new(&moved[1].0).is_file());
+        std::fs::rename(parked, lost).unwrap();
+        let list = restore_files(&root, 1, std::slice::from_ref(&root)).unwrap();
+        assert!(list[0].reverted);
+        assert!(root.join("a.pdf").exists() && root.join("b.jpg").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

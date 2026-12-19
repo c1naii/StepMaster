@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ImagePlus,
+  FolderPlus,
   Pencil,
   Plus,
   RotateCcw,
@@ -25,9 +26,10 @@ import {
   useCalm,
 } from "../../components/ui";
 import { fmt, useT } from "../../i18n";
-import { api, isTauri, on, pickImages } from "../../lib/api";
+import { ask } from "../../lib/store";
+import { api, isTauri, on, pickImages, pickPath } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
-import type { WallItem, WallOptions, WallState } from "../../lib/types";
+import type { WallAddResult, WallItem, WallOptions, WallState } from "../../lib/types";
 
 const EXT = ["jpg", "jpeg", "jfif", "png", "bmp", "webp", "gif"];
 const extOk = (p: string) =>
@@ -38,12 +40,15 @@ export function WallpapersPage() {
   const w = t.wallpapers;
   const st = useAsync(api.wallpaperState);
   const data = st.data;
+  const [selection, setSelection] = useState<Set<string> | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [view, setView] = useState<{ list: WallItem[]; index: number } | null>(
     null,
   );
   const [dragOver, setDragOver] = useState(false);
-  const optSeq = useRef(0);
+  const [mode, setMode] = useState<"picture" | "solid" | null>(null);
+  const [choice, setChoice] = useState<string | null>(null);
+  const color = choice ?? data?.color ?? "#161619";
   const reloadRef = useRef(st.reload);
   reloadRef.current = st.reload;
 
@@ -68,7 +73,12 @@ export function WallpapersPage() {
     if (busy) return;
     setBusy(key);
     try {
-      st.setData(await fn());
+      const updated = await fn();
+      st.setData(updated);
+      if (key !== "options" && key !== "add" && key !== "rename") {
+        setMode(null);
+        setChoice(null);
+      }
       if (ok) notify.ok(ok);
     } catch (e) {
       notify.err(e);
@@ -82,38 +92,47 @@ export function WallpapersPage() {
     run(it.id, () => api.wallpaperSet(it.id), w.setDone);
 
   const setOpt = (patch: Partial<WallOptions>) => {
-    if (!data) return;
-    const options = { ...data.options, ...patch };
-    st.setData({ ...data, options });
-    const seq = ++optSeq.current;
-    api
-      .wallpaperOptions(options)
-      .then((s) => seq === optSeq.current && st.setData(s))
-      .catch((e) => {
-        notify.err(e);
-        void st.reload();
-      });
+    if (data) void run("options", () => api.wallpaperOptions({ ...data.options, ...patch }));
   };
 
+  const add = async (fn: () => Promise<WallAddResult>) => {
+    await run("add", async () => {
+      const r = await fn();
+      if (r.added) notify.ok(fmt(w.added, { n: r.added }));
+      if (r.duplicates) notify.ok(fmt(w.duplicate, { n: r.duplicates }));
+      if (r.failed.length) notify.err(fmt(w.addFailed, { list: r.failed.slice(0, 3).join(", ") }));
+      return r.state;
+    });
+  };
+  const pickFolder = async () => {
+    const path = await pickPath({ directory: true }).catch((e) => { notify.err(e); return null; });
+    if (path) await add(() => api.wallpaperFolder(path));
+  };
   const addPaths = async (paths: string[]) => {
     const list = paths.filter(extOk);
-    if (!list.length) {
-      notify.err(w.notImage);
-      return;
+    if (!list.length) return notify.err(w.notImage);
+    await add(() => api.wallpaperAdd(list));
+  };
+  const remove = async (items: WallItem[]) => {
+    if (!items.length || busy) return;
+    const label = items.length > 1 ? t.common.delete + " (" + items.length + ")" : t.common.delete;
+    if (await ask({
+      title: w.remove, text: w.removeHint,
+      details: items.map((item, i) => items.length > 1 ? (i + 1) + ". " + item.name : item.name),
+      confirmLabel: label, cancelLabel: t.common.cancel, danger: true,
+    })) {
+      await run("remove", async () => {
+        const updated = await api.wallpaperRemove(items.map((item) => item.id));
+        setSelection(null);
+        return updated;
+      }, w.removed);
     }
-    if (busy) return;
-    setBusy("add");
-    try {
-      const r = await api.wallpaperAdd(list);
-      st.setData(r.state);
-      if (r.added) notify.ok(fmt(w.added, { n: r.added }));
-      if (r.failed.length)
-        notify.err(fmt(w.addFailed, { list: r.failed.slice(0, 3).join(", ") }));
-    } catch (e) {
-      notify.err(e);
-    } finally {
-      setBusy(null);
-    }
+  };
+  const toggleItem = (id: string) => {
+    const next = new Set(selection);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelection(next);
   };
   const addRef = useRef(addPaths);
   addRef.current = addPaths;
@@ -167,7 +186,7 @@ export function WallpapersPage() {
     const old = data?.mine.find((x) => x.id === e.id)?.name;
     if (!save || !name || name === old) return;
     try {
-      st.setData(await api.wallpaperRename(e.id, name));
+      await run("rename", () => api.wallpaperRename(e.id, name));
     } catch (err) {
       notify.err(err);
     }
@@ -176,12 +195,16 @@ export function WallpapersPage() {
   const card = (it: WallItem, list: WallItem[], i: number) => {
     const active = data?.current === it.id;
     const setting = busy === it.id;
+    const picking = !it.builtin && selection !== null;
+    const checked = selection?.has(it.id) ?? false;
     return (
-      <div key={it.id} className={`wp-card${active ? " active" : ""}`}>
+      <div key={it.id} className={`wp-card${(picking ? checked : active) ? " active" : ""}`}>
         <button
           className="wp-thumb"
-          onClick={() => setView({ list, index: i })}
-          aria-label={`${w.view}: ${it.name}`}
+          disabled={!!busy}
+          aria-pressed={picking ? checked : undefined}
+          onClick={() => picking ? toggleItem(it.id) : setView({ list, index: i })}
+          aria-label={`${picking ? w.select : w.view}: ${it.name}`}
         >
           <img
             src={it.thumb}
@@ -216,7 +239,7 @@ export function WallpapersPage() {
             {active ? <span className="wp-badge">{w.active}</span> : null}
           </div>
         )}
-        {!it.builtin && edit?.id !== it.id ? (
+        {!picking && !it.builtin && edit?.id !== it.id ? (
           <button
             className="wp-edit"
             title={w.rename}
@@ -227,41 +250,46 @@ export function WallpapersPage() {
             <Pencil size={13} />
           </button>
         ) : null}
-        {!it.builtin ? (
+        {!picking && !it.builtin ? (
           <button
             className="wp-del"
             title={w.remove}
             aria-label={w.remove}
             disabled={!!busy}
-            onClick={() =>
-              run("del:" + it.id, () => api.wallpaperRemove(it.id), w.removed)
-            }
+            onClick={() => void remove([it])}
           >
             <Trash2 size={14} />
           </button>
         ) : null}
-        <button
-          className={`wp-plus${active ? " on" : ""}`}
-          title={active ? w.active : w.setNow}
-          aria-label={active ? w.active : w.setNow}
-          disabled={!!busy && !setting}
-          onClick={() => !active && setWall(it)}
-        >
-          {setting ? (
-            <Spinner size={16} />
-          ) : active ? (
-            <Check size={18} strokeWidth={2.5} />
-          ) : (
-            <Plus size={18} strokeWidth={2.5} />
-          )}
-        </button>
+        {picking ? (
+          <span className="wp-mark" aria-hidden="true">{checked && <Check size={17} />}</span>
+        ) : (
+          <button
+            className={`wp-plus${active ? " on" : ""}`}
+            title={active ? w.active : w.setNow}
+            aria-label={active ? w.active : w.setNow}
+            disabled={!!busy && !setting}
+            onClick={() => !active && setWall(it)}
+          >
+            {setting ? (
+              <Spinner size={16} />
+            ) : active ? (
+              <Check size={18} strokeWidth={2.5} />
+            ) : (
+              <Plus size={18} strokeWidth={2.5} />
+            )}
+          </button>
+        )}
       </div>
     );
   };
 
   const o = data?.options;
+  const background = mode ?? (data?.color ? "solid" : "picture");
   const mine = data?.mine ?? [];
   const builtin = data?.builtin ?? [];
+  const selected = mine.filter((item) => selection?.has(item.id));
+  const allSelected = selected.length === mine.length;
 
   return (
     <>
@@ -300,88 +328,74 @@ export function WallpapersPage() {
         <ErrorState error={st.error} onRetry={() => void st.reload()} />
       ) : (
         <>
-          <section className="card wp-settings">
-            {o ? (
+          <section className="card wp-settings" aria-busy={!!busy}>
+            {o && data ? (
               <>
                 <div className="wp-row">
-                  <div className="wp-label">{w.fit}</div>
-                  <Tabs
-                    value={o.fit === "span" ? "fill" : o.fit}
-                    onChange={(fit) => setOpt({ fit })}
-                    items={[
-                      { id: "fill", label: w.fitFill },
-                      { id: "fit", label: w.fitFit },
-                      { id: "stretch", label: w.fitStretch },
-                      { id: "center", label: w.fitCenter },
-                    ]}
-                  />
-                </div>
-                <div className="wp-row">
-                  <div className="cell-main">
-                    <div className="wp-label">{w.auto}</div>
-                    <div className="wp-hint">{w.autoHint}</div>
+                  <div inert={!!busy}>
+                    <Tabs value={background} onChange={setMode}
+                      items={[{ id: "picture", label: w.picture }, { id: "solid", label: w.solid }]} />
                   </div>
-                  <Toggle
-                    checked={o.auto}
-                    onChange={(auto) => setOpt({ auto })}
-                    label={w.auto}
-                  />
+                  {background === "picture" &&
+                    <label className="row" style={{ gap: 12 }}>
+                      {w.fit}
+                      <select className="select" value={o.fit} disabled={!!busy}
+                        onChange={(e) => setOpt({ fit: e.target.value as WallOptions["fit"] })}>
+                        {Object.entries({ fill: w.fitFill, fit: w.fitFit, stretch: w.fitStretch, center: w.fitCenter, tile: w.fitTile, span: w.fitSpan })
+                          .map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                      </select>
+                    </label>}
                 </div>
-                <AnimatePresence initial={false}>
-                  {o.auto ? (
-                    <motion.div
-                      className="wp-auto"
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: "auto", opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
-                    >
-                      <div className="wp-auto-inner">
-                        <div className="wp-row">
-                          <div className="wp-label">{w.every}</div>
-                          <Tabs
-                            value={String(o.interval)}
-                            onChange={(v) => setOpt({ interval: Number(v) })}
-                            items={[
-                              { id: "15", label: w.i15 },
-                              { id: "60", label: w.i60 },
-                              { id: "360", label: w.i360 },
-                              { id: "1440", label: w.i1440 },
-                              { id: "0", label: w.iLogin },
-                            ]}
-                          />
-                        </div>
-                        <div className="wp-row">
-                          <div className="wp-label">{w.from}</div>
-                          <Tabs
-                            value={o.source}
-                            onChange={(source) => setOpt({ source })}
-                            items={[
-                              { id: "all", label: w.srcAll },
-                              { id: "mine", label: w.srcMine },
-                              { id: "builtin", label: w.srcBuiltin },
-                            ]}
-                          />
-                        </div>
-                        <div className="wp-row">
-                          <div className="wp-label">{w.shuffle}</div>
-                          <Toggle
-                            checked={o.shuffle}
-                            onChange={(shuffle) => setOpt({ shuffle })}
-                            label={w.shuffle}
-                          />
-                        </div>
+                {background === "solid" ? (
+                  <div className="wp-row">
+                    <div className="row wrap" style={{ gap: 8 }}>
+                      {["#161619", "#393D46", "#637385", "#18466D", "#256357", "#704555", "#614E82", "#BC8E61"].map((c) =>
+                        <button key={c} className="wp-swatch" aria-label={c} aria-pressed={color === c}
+                          style={{ backgroundColor: c }} onClick={() => setChoice(c)} />)}
+                      <input type="color" aria-label={w.solid} value={color}
+                        onChange={(e) => setChoice(e.target.value.toUpperCase())} />
+                      <span className="small">{color}</span>
+                    </div>
+                    <button className="btn btn-primary" disabled={!!busy || (data.color === color && !o.auto)}
+                      onClick={() => run("color", () => api.wallpaperColor(color), w.setDone)}>
+                      {busy === "color" ? <Spinner /> : <Check size={16} />}{w.applyColor}
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="wp-row">
+                      <div className="cell-main">
+                        <div className="wp-label">{w.auto}</div>
+                        <div className="wp-hint">{data.paused ? w.paused : w.autoHint}</div>
                       </div>
-                    </motion.div>
-                  ) : null}
-                </AnimatePresence>
+                      <Toggle checked={o.auto} disabled={!!busy} onChange={(auto) => setOpt({ auto })} label={w.auto} />
+                    </div>
+                    {o.auto && <div className="wp-auto-inner" inert={!!busy}>
+                      <div className="wp-row">
+                        <label className="row" style={{ gap: 12 }}>
+                          {w.every}
+                          <select className="select" value={o.interval} onChange={(e) => setOpt({ interval: Number(e.target.value) })}>
+                            {[1, 5, 10, 15, 30, 60, 360, 1440, 0].map((n) =>
+                              <option key={n} value={n}>{n === 0 ? w.iLogin : n === 1440 ? w.i1440 : n === 360 ? w.i360 : n === 60 ? w.i60 : w.i15.replace("15", String(n))}</option>)}
+                          </select>
+                        </label>
+                        <Tabs value={o.source} onChange={(source) => setOpt({ source })}
+                          items={[{ id: "all", label: w.srcAll }, { id: "mine", label: w.srcMine }, { id: "builtin", label: w.srcBuiltin }]} />
+                      </div>
+                      <div className="wp-row">
+                        <div className="wp-label">{w.shuffle}</div>
+                        <Toggle checked={o.shuffle} onChange={(shuffle) => setOpt({ shuffle })} label={w.shuffle} />
+                      </div>
+                      {(data.isLaptop || o.pauseOnBattery) && <div className="wp-row">
+                        <div className="wp-label">{w.pauseBattery}</div>
+                        <Toggle checked={o.pauseOnBattery} onChange={(pauseOnBattery) => setOpt({ pauseOnBattery })} label={w.pauseBattery} />
+                      </div>}
+                    </div>}
+                  </>
+                )}
+                {data.rotationError && <div role="alert" className="notice warn">{data.rotationError}</div>}
               </>
-            ) : (
-              <>
-                <Skeleton h={34} />
-                <Skeleton h={34} />
-              </>
-            )}
+            ) : <Skeleton h={86} />}
           </section>
 
           <div className="wp-head">
@@ -391,16 +405,41 @@ export function WallpapersPage() {
                 <span className="wp-count">{mine.length}</span>
               ) : null}
             </h2>
-            {mine.length ? (
-              <button
-                className="btn btn-secondary sm"
-                onClick={pick}
-                disabled={!!busy}
-              >
-                {busy === "add" ? <Spinner size={14} /> : <Plus size={15} />}
-                {w.add}
-              </button>
-            ) : null}
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              {selection && mine.length ? (
+                <>
+                  <button className="btn btn-secondary sm" disabled={!!busy} onClick={() => setSelection(null)}>
+                    {t.common.cancel}
+                  </button>
+                  <button className="btn btn-secondary sm" disabled={!!busy}
+                    onClick={() => setSelection(new Set(allSelected ? [] : mine.map((item) => item.id)))}>
+                    {allSelected ? w.clearSelection : w.selectAll}
+                  </button>
+                  <button className="btn btn-danger sm" disabled={!!busy || !selected.length}
+                    onClick={() => void remove(selected)}>
+                    {busy === "remove" ? <Spinner size={14} /> : <Trash2 size={15} />}
+                    {t.common.delete} ({selected.length})
+                  </button>
+                </>
+              ) : (
+                <>
+                  {!!mine.length && (
+                    <button className="btn btn-secondary sm" disabled={!!busy} onClick={() => setSelection(new Set())}>
+                      {w.select}
+                    </button>
+                  )}
+                  <button className="btn btn-secondary sm" title={w.folderHint} onClick={pickFolder} disabled={!!busy}>
+                    <FolderPlus size={15} />{w.folder}
+                  </button>
+                  {!!mine.length && (
+                    <button className="btn btn-secondary sm" onClick={pick} disabled={!!busy}>
+                      {busy === "add" ? <Spinner size={14} /> : <Plus size={15} />}
+                      {w.add}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
           {!data ? (
             <Skeleton h={150} r={16} />
@@ -510,7 +549,7 @@ function Viewer({
     let dead = false;
     api
       .wallpaperView(id)
-      .then((src) => !dead && src && setFull((f) => ({ ...f, [id]: src })))
+      .then((src) => !dead && src && setFull({ [id]: src }))
       .catch(() => undefined);
     return () => {
       dead = true;
@@ -557,7 +596,7 @@ function Viewer({
           }}
         >
           <img
-            className="wp-stage-img wp-stage-thumb"
+            className={full[it.id] ? "wp-stage-img wp-stage-thumb" : "wp-stage-img"}
             src={it.thumb}
             alt=""
             draggable={false}

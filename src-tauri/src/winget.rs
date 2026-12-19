@@ -89,8 +89,8 @@ const REGISTER: &str = "Add-AppxPackage -RegisterByFamilyName -MainPackage Micro
 /// The way from Microsoft's docs: register App Installer if it's only unregistered, otherwise the
 /// official Microsoft.WinGet.Client module (PSGallery) runs Repair-WinGetPackageManager, which
 /// downloads winget and its dependencies from Microsoft; Windows checks their signature on install.
-/// Runs once at a time: the startup run and the "Install" tab share it.
-pub fn ensure_winget() -> Res<()> {
+/// Runs only after the user requests installation.
+fn ensure_winget() -> Res<()> {
     static SETUP: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _g = SETUP.lock();
     if winget_exe().is_some() {

@@ -281,6 +281,8 @@ export interface AutoSortState {
   desktopPath: string;
   /** Type -> its Windows folder (only the types that have one). */
   winDirs: Partial<Record<SortCat, string>>;
+  unavailableDirs: SortCat[];
+  lastError?: string;
 }
 
 /** One change made by StepMaster ("What StepMaster changed"). */
@@ -522,7 +524,8 @@ export interface WallItem {
   height: number;
 }
 export interface WallOptions {
-  fit: "fill" | "fit" | "stretch" | "center" | "span";
+  fit: "fill" | "fit" | "stretch" | "center" | "span" | "tile";
+  pauseOnBattery: boolean;
   auto: boolean;
   /** Minutes between changes; 0 = at Windows sign-in. */
   interval: number;
@@ -535,9 +538,14 @@ export interface WallState {
   current: string | null;
   options: WallOptions;
   canRestore: boolean;
+  color: string | null;
+  isLaptop: boolean;
+  paused: boolean;
+  rotationError: string | null;
 }
 export interface WallAddResult {
   state: WallState;
   added: number;
+  duplicates: number;
   failed: string[];
 }

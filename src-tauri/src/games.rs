@@ -5,6 +5,7 @@ use crate::util::{self, tr, Res};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
@@ -44,6 +45,19 @@ struct Saved {
     relaunch: Vec<String>,
 }
 
+impl Saved {
+    fn pending_options(&self) -> Vec<String> {
+        [
+            ("powerPlan", self.power_scheme.is_some() || self.created_scheme.is_some()),
+            ("gameMode", self.auto_game_mode.is_some()),
+            ("visualEffects", self.transparency.is_some() || self.client_anim.is_some()),
+            ("pauseUpdates", self.wu_values.is_some()),
+            ("disableProxy", self.proxy_enable.is_some()),
+            ("relaunch", !self.relaunch.is_empty()),
+        ].into_iter().filter(|(_, pending)| *pending).map(|(name, _)| name.to_string()).collect()
+    }
+}
+
 /// Previous registry value, explicitly recording "did not exist" (so revert deletes it).
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -66,11 +80,17 @@ fn state_path(dir: &Path) -> PathBuf {
 }
 
 pub fn is_active(dir: &Path) -> bool {
-    load(dir).active
+    load(dir).is_ok_and(|s| s.active)
 }
 
-fn load(dir: &Path) -> Saved {
-    std::fs::read_to_string(state_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+/// Missing means the first run. Never overwrite a snapshot we cannot read or parse.
+fn load(dir: &Path) -> Res<Saved> {
+    let text = match std::fs::read_to_string(state_path(dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+        Err(e) => return Err(format!("game-mode.json: {e}")),
+    };
+    serde_json::from_str(&text).map_err(|e| format!("game-mode.json: {e}"))
 }
 
 pub(crate) fn is_laptop() -> bool {
@@ -96,8 +116,8 @@ pub struct Status {
     proxy_on: bool,
 }
 
-fn proxy_enabled() -> bool {
-    get_dword(HKEY_CURRENT_USER, INET_SETTINGS, "ProxyEnable") == Some(1)
+fn proxy_enabled() -> Res<bool> {
+    Ok(get_dword(HKEY_CURRENT_USER, INET_SETTINGS, "ProxyEnable")? == Some(1))
 }
 
 fn status_of(s: &Saved) -> Status {
@@ -107,13 +127,13 @@ fn status_of(s: &Saved) -> Status {
         applied: s.applied.clone(),
         is_laptop: is_laptop(),
         relaunch: s.relaunch.iter().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect(),
-        proxy_on: proxy_enabled(),
+        proxy_on: proxy_enabled().unwrap_or(false),
     }
 }
 
 #[tauri::command]
-pub fn game_status(state: State<'_, AppState>) -> Status {
-    status_of(&load(&state.data_dir))
+pub fn game_status(state: State<'_, AppState>) -> Res<Status> {
+    Ok(status_of(&load(&state.data_dir)?))
 }
 
 fn active_scheme() -> Option<String> {
@@ -147,58 +167,126 @@ fn set_scheme(guid: &str) -> bool {
     util::run_hidden("powercfg.exe", &["/setactive", guid]).map(|r| r.0).unwrap_or(false)
 }
 
-/// Activates High performance. Returns Some(guid) if a copy had to be created (to delete later).
-fn enable_high_performance() -> Res<Option<String>> {
+fn delete_scheme(guid: &str) -> Res<()> {
+    if guid.len() != 36 || find_guid(guid).is_none() {
+        return Err(tr("Неверный код плана питания", "Invalid power plan ID"));
+    }
+    let (ok, _, _) = util::run_hidden("powercfg.exe", &["/delete", guid])?;
+    if !ok {
+        // A retry after a failed snapshot write may find that the plan is already gone.
+        let (listed, out, _) = util::run_hidden("powercfg.exe", &["/list"])?;
+        if !listed || !out.lines().any(|line| find_guid(line).is_some()) || out.to_lowercase().contains(&guid.to_lowercase()) {
+            return Err(tr("Не удалось удалить временный план питания", "Couldn't delete the temporary power plan"));
+        }
+    }
+    Ok(())
+}
+
+/// Save the copy's GUID before switching to it. An interrupted switch must be reversible.
+fn enable_high_performance(saved: &mut Saved, persist: impl FnOnce(&Saved) -> Res<()>) -> Res<()> {
     if set_scheme(HIGH_PERF) {
-        return Ok(None);
+        return Ok(());
     }
     // Hidden on many laptops (Modern Standby): create a copy, then activate it.
     let (ok, out, _) = util::run_hidden("powercfg.exe", &["-duplicatescheme", HIGH_PERF])?;
-    if ok {
-        if let Some(g) = find_guid(&out.to_lowercase().replace(HIGH_PERF, "")) {
-            if set_scheme(&g) {
-                return Ok(Some(g));
-            }
-            let _ = util::run_hidden("powercfg.exe", &["/delete", &g]);
-        }
+    let unavailable = || tr("План «Высокая производительность» недоступен на этом ПК", "High performance plan isn't available on this PC");
+    if !ok {
+        return Err(unavailable());
     }
-    Err(tr("План «Высокая производительность» недоступен на этом ПК", "High performance plan isn't available on this PC"))
+    let guid = find_guid(&out.to_lowercase().replace(HIGH_PERF, "")).ok_or_else(unavailable)?;
+    saved.created_scheme = Some(guid.clone());
+    let result = persist(saved).and_then(|_| set_scheme(&guid).then_some(()).ok_or_else(unavailable));
+    if let Err(e) = result {
+        let mut errors = vec![e];
+        restore_pending(&mut saved.created_scheme, &mut errors, |g| delete_scheme(g));
+        return Err(errors.join("; "));
+    }
+    Ok(())
 }
 
-fn get_dword(hive: HKEY, path: &str, name: &str) -> Option<u32> {
-    RegKey::predef(hive).open_subkey(path).ok()?.get_value::<u32, _>(name).ok()
+/// Only "not found" means there was no value. Access and type errors must stop the change.
+fn optional<T>(result: io::Result<T>) -> Res<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn get_dword(hive: HKEY, path: &str, name: &str) -> Res<Option<u32>> {
+    optional(RegKey::predef(hive).open_subkey(path).and_then(|k| k.get_value(name)))
 }
 
 fn set_dword(hive: HKEY, path: &str, name: &str, v: Option<u32>) -> Res<()> {
-    let (k, _) = RegKey::predef(hive).create_subkey(path).map_err(|e| e.to_string())?;
     match v {
-        Some(v) => k.set_value(name, &v).map_err(|e| e.to_string()),
-        None => {
-            let _ = k.delete_value(name);
-            Ok(())
-        }
+        Some(v) => RegKey::predef(hive).create_subkey(path)
+            .and_then(|(k, _)| k.set_value(name, &v)).map_err(|e| e.to_string()),
+        None => optional(RegKey::predef(hive).open_subkey_with_flags(path, KEY_SET_VALUE)
+            .and_then(|k| k.delete_value(name))).map(|_| ()),
     }
 }
 
-fn client_animation() -> Option<bool> {
+fn set_transparency(value: Option<u32>) -> Res<()> {
+    set_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency", value)
+        .map_err(|e| format!("{}: {e}", tr("Прозрачность", "Transparency")))
+}
+
+fn client_animation() -> Res<bool> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
     let mut v: i32 = 0;
     let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut v as *mut _ as *mut _, 0) };
-    (ok != 0).then_some(v != 0)
+    if ok == 0 {
+        return Err(format!("SPI_GETCLIENTAREAANIMATION: {}", io::Error::last_os_error()));
+    }
+    Ok(v != 0)
 }
 
-fn set_client_animation(on: bool) {
+fn set_client_animation(on: bool) -> Res<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETCLIENTAREAANIMATION,
     };
-    unsafe {
+    let ok = unsafe {
         SystemParametersInfoW(
             SPI_SETCLIENTAREAANIMATION,
             0,
             on as usize as *mut _,
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        );
+        )
+    };
+    if ok == 0 {
+        return Err(format!("SPI_SETCLIENTAREAANIMATION: {}", io::Error::last_os_error()));
     }
+    Ok(())
+}
+
+/// Clear only a successfully restored value. Other settings can still be restored on error.
+fn restore_pending<T>(previous: &mut Option<T>, errors: &mut Vec<String>, restore: impl FnOnce(&T) -> Res<()>) {
+    if let Some(value) = previous.as_ref() {
+        match restore(value) {
+            Ok(()) => *previous = None,
+            Err(e) => errors.push(e),
+        }
+    }
+}
+
+fn apply_visuals(
+    saved: &mut Saved,
+    mut transparency: impl FnMut(Option<u32>) -> Res<()>,
+    animation: impl FnOnce(bool) -> Res<()>,
+) -> Res<()> {
+    if let Err(e) = transparency(Some(0)) {
+        saved.transparency = None;
+        saved.client_anim = None;
+        return Err(e);
+    }
+    if let Err(e) = animation(false) {
+        saved.client_anim = None;
+        let mut errors = vec![e];
+        restore_pending(&mut saved.transparency, &mut errors, |prev| transparency(prev.restore()));
+        return Err(errors.join("; "));
+    }
+    saved.applied.push("visualEffects".into());
+    Ok(())
 }
 
 fn iso(t: SystemTime) -> String {
@@ -209,16 +297,19 @@ fn iso(t: SystemTime) -> String {
     format!("{date}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
-fn read_wu() -> HashMap<String, String> {
+fn read_wu() -> Res<HashMap<String, String>> {
     let mut m = HashMap::new();
-    if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(WU_UX, KEY_READ | KEY_WOW64_64KEY) {
+    if let Some(k) = optional(RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(WU_UX, KEY_READ | KEY_WOW64_64KEY))? {
         for n in WU_VALUES {
-            if let Ok(v) = k.get_value::<String, _>(n) {
+            if let Some(v) = optional(k.get_value::<String, _>(n))? {
+                if !valid_pause_value(&v) {
+                    return Err(tr("Не удалось сохранить текущую паузу обновлений", "Couldn't back up the current update pause"));
+                }
                 m.insert((*n).to_string(), v);
             }
         }
     }
-    m
+    Ok(m)
 }
 
 /// Only well-formed pause dates no further than 40 days ahead are ever written
@@ -241,14 +332,17 @@ fn valid_pause_value(v: &str) -> bool {
 }
 
 fn write_wu(values: &HashMap<String, String>) -> Res<()> {
+    if values.values().any(|v| !valid_pause_value(v)) {
+        return Err(tr("Неверная дата паузы обновлений", "Invalid update pause date"));
+    }
     let (k, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
         .create_subkey_with_flags(WU_UX, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
         .map_err(|e| e.to_string())?;
     for n in WU_VALUES {
-        match values.get(*n).filter(|v| valid_pause_value(v)) {
+        match values.get(*n) {
             Some(v) => k.set_value(n, v).map_err(|e| e.to_string())?,
             None => {
-                let _ = k.delete_value(n);
+                optional(k.delete_value(n))?;
             }
         }
     }
@@ -269,6 +363,53 @@ pub struct Options {
     /// Open the closed programs again when game mode is turned off.
     #[serde(default)]
     relaunch: bool,
+}
+
+/// Capture every requested value before we touch the system. A failed read skips that
+/// option entirely, otherwise a later undo would have to guess what to restore.
+fn snapshot(options: &Options, errors: &mut Vec<String>) -> Saved {
+    let mut saved = Saved {
+        active: true,
+        since: Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+        ..Saved::default()
+    };
+    if options.power_plan {
+        saved.power_scheme = active_scheme();
+        if saved.power_scheme.is_none() {
+            errors.push(tr("Не удалось прочитать план питания", "Couldn't read the current power plan"));
+        }
+    }
+    if options.game_mode {
+        match get_dword(HKEY_CURRENT_USER, GAMEBAR, "AutoGameModeEnabled") {
+            Ok(v) => saved.auto_game_mode = Some(PrevDword::of(v)),
+            Err(e) => errors.push(format!("AutoGameModeEnabled: {e}")),
+        }
+    }
+    if options.visual_effects {
+        let transparency = get_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency");
+        match (transparency, client_animation()) {
+            (Ok(t), Ok(a)) => {
+                saved.transparency = Some(PrevDword::of(t));
+                saved.client_anim = Some(a);
+            }
+            (Err(e), _) => errors.push(format!("EnableTransparency: {e}")),
+            (_, Err(e)) => errors.push(e),
+        }
+    }
+    if options.pause_updates {
+        match read_wu() {
+            Ok(values) => saved.wu_values = Some(values),
+            Err(e) => errors.push(e),
+        }
+    }
+    if options.disable_proxy {
+        match proxy_enabled() {
+            Ok(true) => saved.proxy_enable = Some(1),
+            Ok(false) => {}
+            Err(e) => errors.push(format!("ProxyEnable: {e}")),
+        }
+    }
+    saved
 }
 
 /// A path from game-mode.json (user-writable folder) that is safe to start again:
@@ -307,51 +448,40 @@ pub async fn game_apply(app: AppHandle, options: Options) -> Res<Status> {
         let _g = GAME_LOCK.lock();
         let st = app.state::<AppState>();
         let dir = st.data_dir.clone();
-        let mut saved = load(&dir);
+        let saved = load(&dir)?;
         if saved.active {
             return Ok(status_of(&saved));
         }
-        saved = Saved {
-            active: true,
-            since: Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
-            ..Saved::default()
-        };
         let path = state_path(&dir);
         let mut errors = Vec::new();
-        // The previous value is saved BEFORE each change, so a crash mid-way can still be reverted.
+        let mut saved = snapshot(&options, &mut errors);
         let persist = |s: &Saved| write_json(&path, s);
+        persist(&saved)?;
 
-        if options.power_plan {
-            saved.power_scheme = active_scheme();
-            persist(&saved)?;
-            match enable_high_performance() {
-                Ok(created) => {
-                    saved.created_scheme = created;
-                    saved.applied.push("powerPlan".into());
+        if saved.power_scheme.is_some() {
+            match enable_high_performance(&mut saved, persist) {
+                Ok(()) => saved.applied.push("powerPlan".into()),
+                Err(e) => {
+                    saved.power_scheme = None;
+                    errors.push(e);
                 }
-                Err(e) => errors.push(e),
             }
         }
-        if options.game_mode {
-            saved.auto_game_mode = Some(PrevDword::of(get_dword(HKEY_CURRENT_USER, GAMEBAR, "AutoGameModeEnabled")));
-            persist(&saved)?;
+        if saved.auto_game_mode.is_some() {
             match set_dword(HKEY_CURRENT_USER, GAMEBAR, "AutoGameModeEnabled", Some(1)) {
                 Ok(()) => saved.applied.push("gameMode".into()),
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    saved.auto_game_mode = None;
+                    errors.push(e);
+                }
             }
         }
-        if options.visual_effects {
-            saved.transparency = Some(PrevDword::of(get_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency")));
-            saved.client_anim = client_animation();
-            persist(&saved)?;
-            let _ = set_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency", Some(0));
-            set_client_animation(false);
-            saved.applied.push("visualEffects".into());
+        if saved.transparency.is_some() && saved.client_anim.is_some() {
+            if let Err(e) = apply_visuals(&mut saved, set_transparency, set_client_animation) {
+                errors.push(e);
+            }
         }
-        if options.pause_updates {
-            let prev = read_wu();
-            saved.wu_values = Some(prev.clone());
-            persist(&saved)?;
+        if saved.wu_values.is_some() {
             let now = SystemTime::now();
             let until = now + std::time::Duration::from_secs(24 * 3600);
             let mut v = HashMap::new();
@@ -367,15 +497,20 @@ pub async fn game_apply(app: AppHandle, options: Options) -> Res<Status> {
             }
             match write_wu(&v) {
                 Ok(()) => saved.applied.push("pauseUpdates".into()),
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    errors.push(e);
+                    // Some of the six values may have been changed already.
+                    restore_pending(&mut saved.wu_values, &mut errors, write_wu);
+                }
             }
         }
-        if options.disable_proxy && proxy_enabled() {
-            saved.proxy_enable = Some(1);
-            persist(&saved)?;
+        if saved.proxy_enable.is_some() {
             match crate::diagnostics::set_proxy_enable(0) {
                 Ok(()) => saved.applied.push("disableProxy".into()),
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    saved.proxy_enable = None;
+                    errors.push(e);
+                }
             }
         }
         if !options.close_apps.is_empty() {
@@ -399,13 +534,18 @@ pub async fn game_apply(app: AppHandle, options: Options) -> Res<Status> {
                 let _ = crate::system::kill_pid(&st, p.pid);
             }
         }
-        persist(&saved)?;
-        if saved.applied.is_empty() && !errors.is_empty() {
-            // Nothing worked — don't pretend game mode is on.
-            let _ = std::fs::remove_file(&path);
+        if !errors.is_empty() && saved.pending_options().is_empty() {
+            persist(&Saved::default())?;
             return Err(errors.join("; "));
         }
-        crate::journal::add_at(&dir, "game_mode", "", "", Some(crate::journal::Undo::GameMode));
+        persist(&saved)?;
+        if let Err(e) = crate::journal::try_add_at(&dir, "game_mode", "", "", Some(crate::journal::Undo::GameMode)) {
+            errors.push(e);
+        }
+        if !errors.is_empty() {
+            let message = tr("Игровой режим применён частично", "Game mode was only partially applied");
+            return Err(format!("{message}: {}", errors.join("; ")));
+        }
         Ok(status_of(&saved))
     })
     .await
@@ -434,7 +574,7 @@ fn revert_inner(dir: &std::path::Path, relaunch: bool) -> Res<Status> {
     let _g = GAME_LOCK.lock();
     {
         let dir = dir.to_path_buf();
-        let saved = load(&dir);
+        let saved = load(&dir)?;
         if !saved.active {
             return Ok(status_of(&saved));
         }
@@ -467,14 +607,10 @@ fn revert_inner(dir: &std::path::Path, relaunch: bool) -> Res<Status> {
                 Err(e) => errors.push(e),
             }
         }
-        if let Some(prev) = saved.transparency {
-            let _ = set_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency", prev.restore());
-            left.transparency = None;
-        }
-        if let Some(prev) = saved.client_anim {
-            set_client_animation(prev);
-            left.client_anim = None;
-        }
+        restore_pending(&mut left.transparency, &mut errors, |prev| {
+            set_dword(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency", prev.restore())
+        });
+        restore_pending(&mut left.client_anim, &mut errors, |prev| set_client_animation(*prev));
         if let Some(prev) = &saved.wu_values {
             match write_wu(prev) {
                 Ok(()) => left.wu_values = None,
@@ -495,12 +631,13 @@ fn revert_inner(dir: &std::path::Path, relaunch: bool) -> Res<Status> {
             left.relaunch.clear();
         }
         if !errors.is_empty() {
+            left.applied = left.pending_options();
             write_json(&state_path(&dir), &left)?;
             return Err(errors.join("; "));
         }
         let cleared = Saved::default();
         write_json(&state_path(&dir), &cleared)?;
-        crate::journal::mark_reverted(&dir, |u| matches!(u, crate::journal::Undo::GameMode));
+        crate::journal::mark_reverted(&dir, |u| matches!(u, crate::journal::Undo::GameMode))?;
         Ok(status_of(&cleared))
     }
 }
@@ -635,6 +772,18 @@ pub fn gpu_pref_remove(app: AppHandle, exe: String) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visual_failures_keep_only_unrestored_values() {
+        let mut state = Saved { transparency: Some(PrevDword::of(Some(1))), client_anim: Some(true), ..Saved::default() };
+        assert!(apply_visuals(&mut state, |v| if v == Some(0) { Ok(()) } else { Err("write".into()) }, |_| Err("animation".into())).is_err());
+        assert!(state.transparency.is_some() && state.client_anim.is_none());
+        let mut errors = Vec::new();
+        restore_pending(&mut state.transparency, &mut errors, |_| Err("busy".into()));
+        assert!(state.transparency.is_some() && errors.len() == 1);
+        restore_pending(&mut state.transparency, &mut errors, |_| Ok(()));
+        assert!(state.transparency.is_none());
+    }
+
     #[test]
     fn gpu_tokens_kept() {
         assert_eq!(merge_gpu(None, Some(2)).as_deref(), Some("GpuPreference=2;"));

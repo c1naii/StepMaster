@@ -32,27 +32,29 @@ macro_rules! builtin {
 }
 
 const BUILTIN: &[Builtin] = &[
-    builtin!("win10", "10"),
-    builtin!("win7", "7"),
-    builtin!("xp", "XP"),
-    builtin!("win11", "11"),
+    builtin!("snow", "Snow"),
     builtin!("cat", "Cat"),
     builtin!("iceberg", "Iceberg"),
     builtin!("pinky", "Pinky"),
     builtin!("backrooms", "Backrooms"),
     builtin!("vi", "VI"),
+    builtin!("win10", "10"),
+    builtin!("win7", "7"),
+    builtin!("xp", "XP"),
+    builtin!("win11", "11"),
 ];
 
 /// Formats accepted when adding; jpg/png/bmp are kept as is, the rest is converted to jpg.
 const IMPORT_EXT: &[&str] = &["jpg", "jpeg", "jfif", "png", "bmp", "webp", "gif"];
 const STORED_EXT: &[&str] = &["jpg", "png", "bmp"];
 const MAX_IMPORT: u64 = 200 * 1024 * 1024;
-const FITS: &[&str] = &["fill", "fit", "stretch", "center", "span"];
+const FITS: &[&str] = &["fill", "fit", "stretch", "center", "tile", "span"];
 const SOURCES: &[&str] = &["all", "mine", "builtin"];
 const DESKTOP: &str = r"Control Panel\Desktop";
 
 /// Serializes every read-modify-write of wallpaper.json (UI commands + rotation thread).
 static LOCK: Mutex<()> = Mutex::new(());
+static ROTATION_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -63,11 +65,12 @@ pub struct Options {
     pub interval: u32,
     pub shuffle: bool,
     pub source: String,
+    pub pause_on_battery: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { fit: "fill".into(), auto: false, interval: 60, shuffle: true, source: "all".into() }
+        Self { fit: "fill".into(), auto: false, interval: 60, shuffle: true, source: "all".into(), pause_on_battery: false }
     }
 }
 
@@ -77,6 +80,7 @@ struct Saved {
     options: Options,
     last_change: u64,
     last_id: Option<String>,
+    solid: Option<u32>,
     /// Library file name -> name shown to the user (the original file name).
     names: HashMap<String, String>,
     /// The wallpaper that was on the desktop when StepMaster started ("Restore" puts it back).
@@ -90,6 +94,7 @@ struct Previous {
     backup: Option<String>,
     style: Option<String>,
     tile: Option<String>,
+    color: Option<u32>,
 }
 
 #[derive(Serialize, Clone)]
@@ -112,6 +117,10 @@ pub struct WallState {
     current: Option<String>,
     options: Options,
     can_restore: bool,
+    color: Option<String>,
+    is_laptop: bool,
+    paused: bool,
+    rotation_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +128,7 @@ pub struct WallState {
 pub struct AddResult {
     state: WallState,
     added: u32,
+    duplicates: u32,
     failed: Vec<String>,
 }
 
@@ -137,8 +147,12 @@ fn state_path(data: &Path) -> PathBuf {
     data.join("wallpaper.json")
 }
 
-fn load(data: &Path) -> Saved {
-    fs::read_to_string(state_path(data)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+fn load(data: &Path) -> Res<Saved> {
+    match fs::read_to_string(state_path(data)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("wallpaper.json: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn save(data: &Path, s: &Saved) -> Res<()> {
@@ -217,21 +231,25 @@ fn make_thumb(img: &image::DynamicImage, dst: &Path) -> Res<()> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 84).encode_image(&t).map_err(|e| e.to_string())
 }
 
-/// User library, newest first. Missing thumbnails are rebuilt; unreadable files are skipped.
-fn mine_items(data: &Path, names: &HashMap<String, String>) -> Vec<Item> {
+fn library_files(data: &Path) -> Vec<PathBuf> {
     let lib = lib_dir(data);
-    let thumbs = thumbs_dir(data);
     let Ok(rd) = fs::read_dir(&lib) else { return vec![] };
     let mut files: Vec<(SystemTime, PathBuf)> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && stored_ext(p))
+        .filter(|p| p.is_file() && stored_ext(p) && !crate::fsops::is_reparse_path(p))
         .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
         .collect();
-    files.sort_by_key(|x| std::cmp::Reverse(x.0));
-    files
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
+/// User library, newest first. Missing thumbnails are rebuilt; unreadable files are skipped.
+fn mine_items(data: &Path, names: &HashMap<String, String>) -> Vec<Item> {
+    let thumbs = thumbs_dir(data);
+    library_files(data)
         .into_iter()
-        .filter_map(|(_, p)| {
+        .filter_map(|p| {
             let file = p.file_name()?.to_string_lossy().to_string();
             let stem = p.file_stem()?.to_string_lossy().to_string();
             let thumb = thumbs.join(format!("{stem}.jpg"));
@@ -289,29 +307,33 @@ fn same_path(a: &str, b: &str) -> bool {
     !a.is_empty() && a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"))
 }
 
-fn build_state(data: &Path, s: &Saved) -> WallState {
-    let _ = ensure_builtin(data);
+fn build_state(data: &Path, s: &Saved) -> Res<WallState> {
+    ensure_builtin(data)?;
     let builtin = builtin_items(data);
     let mine = mine_items(data, &s.names);
-    let cur = spi_get();
+    let cur = spi_get()?;
     let current = builtin.iter().chain(mine.iter()).find(|i| same_path(&i.path, &cur)).map(|i| i.id.clone());
-    WallState { builtin, mine, current, options: s.options.clone(), can_restore: s
-            .previous
-            .as_ref()
-            .is_some_and(|p| !same_path(&p.path, &cur) && !p.backup.as_deref().is_some_and(|b| same_path(b, &cur))) }
+    let color = cur.is_empty().then(|| color_hex(desktop_color()));
+    let can_restore = s.previous.is_some() && (current.is_some() || owns_solid(s, &cur));
+    Ok(WallState {
+        builtin, mine, current, options: s.options.clone(), can_restore, color,
+        is_laptop: crate::games::is_laptop(),
+        paused: s.options.auto && s.options.pause_on_battery && on_battery(),
+        rotation_error: ROTATION_ERROR.lock().clone(),
+    })
 }
 
 // ---------- Windows ----------
 
-fn spi_get() -> String {
+fn spi_get() -> Res<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDESKWALLPAPER};
     let mut buf = [0u16; 1024];
     let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr().cast(), 0) };
     if ok == 0 {
-        return String::new();
+        return Err(tr("Не удалось определить текущий фон", "Could not read the desktop background"));
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
+    Ok(String::from_utf16_lossy(&buf[..n]))
 }
 
 fn spi_set(path: &str) -> Res<()> {
@@ -333,6 +355,7 @@ fn fit_values(fit: &str) -> (&'static str, &'static str) {
         "fit" => ("6", "0"),
         "stretch" => ("2", "0"),
         "center" => ("0", "0"),
+        "tile" => ("0", "1"),
         "span" => ("22", "0"),
         _ => ("10", "0"),
     }
@@ -346,48 +369,101 @@ fn set_style(style: &str, tile: &str) -> Res<()> {
     k.set_value("TileWallpaper", &tile.to_string()).map_err(|e| e.to_string())
 }
 
-fn set_desktop(path: &Path, fit: &str) -> Res<()> {
-    let (style, tile) = fit_values(fit);
-    set_style(style, tile)?;
-    spi_set(&path.to_string_lossy())
+// Windows COLORREF uses little-endian RGB, the picker sends #RRGGBB.
+fn parse_color(hex: &str) -> Res<u32> {
+    let bad = || tr("Выберите цвет в формате #RRGGBB", "Choose a color in #RRGGBB format");
+    let digits = hex.strip_prefix('#').filter(|v| v.len() == 6 && v.bytes().all(|c| c.is_ascii_hexdigit())).ok_or_else(bad)?;
+    Ok(u32::from_str_radix(digits, 16).map_err(|_| bad())?.swap_bytes() >> 8)
+}
+
+fn color_hex(rgb: u32) -> String {
+    format!("#{:06X}", rgb.swap_bytes() >> 8)
+}
+
+fn desktop_color() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
+    unsafe { GetSysColor(COLOR_DESKTOP) }
+}
+
+fn set_color(rgb: u32) -> Res<()> {
+    use windows_sys::Win32::Graphics::Gdi::{SetSysColors, COLOR_DESKTOP};
+    let [r, g, b, _] = rgb.to_le_bytes();
+    let k = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(r"Control Panel\Colors", KEY_SET_VALUE)
+        .map_err(|e| e.to_string())?;
+    // SetSysColors updates the running session. Remember the choice at the next sign-in too.
+    if unsafe { SetSysColors(1, &COLOR_DESKTOP, &rgb) } == 0 {
+        return Err(tr("Не удалось изменить цвет фона", "Could not set the background color"));
+    }
+    k.set_value("Background", &format!("{r} {g} {b}")).map_err(|e| e.to_string())
 }
 
 fn is_ours(data: &Path, p: &str) -> bool {
-    let r = root(data).to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-    p.to_ascii_lowercase().replace('/', "\\").starts_with(&r)
+    let root = root(data).to_string_lossy().to_lowercase().replace('/', "\\");
+    p.to_lowercase().replace('/', "\\").starts_with(&(root + "\\"))
 }
 
-/// Remembers what is on the desktop right now (called when StepMaster starts). A picture from
-/// outside StepMaster is copied: Windows' own TranscodedWallpaper is overwritten on every change.
-fn capture_previous(data: &Path, s: &mut Saved) {
-    let cur = spi_get();
-    // Our own picture is on the desktop: the user's original is already remembered, keep it.
-    if is_ours(data, &cur) && s.previous.is_some() {
-        return;
+fn owns_solid(s: &Saved, path: &str) -> bool {
+    path.is_empty() && s.solid.is_some_and(|c| c == desktop_color())
+}
+
+fn snapshot() -> Res<Previous> {
+    let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey(DESKTOP).map_err(|e| e.to_string())?;
+    Ok(Previous {
+        path: spi_get()?,
+        style: k.get_value("WallpaperStyle").ok(),
+        tile: k.get_value("TileWallpaper").ok(),
+        color: Some(desktop_color()),
+        backup: None,
+    })
+}
+
+// Capture immediately before a change. Windows may have replaced its wallpaper while
+// StepMaster was open. Never replace the old backup before the new snapshot is durable.
+fn remember(data: &Path, s: &mut Saved, current: &Previous) -> Res<()> {
+    if s.previous.is_some() && (is_ours(data, &current.path) || owns_solid(s, &current.path)) {
+        return Ok(());
     }
-    let desk = RegKey::predef(HKEY_CURRENT_USER).open_subkey(DESKTOP).ok();
-    let get = |n: &str| desk.as_ref().and_then(|k| k.get_value::<String, _>(n).ok());
-    let mut backup = None;
-    let src = Path::new(&cur);
-    if !cur.is_empty() && src.is_file() && !is_ours(data, &cur) {
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .filter(|e| IMPORT_EXT.contains(&e.as_str()))
-            .unwrap_or_else(|| "jpg".into());
+    let mut previous = current.clone();
+    if !current.path.is_empty() {
+        let src = Path::new(&current.path);
+        let ext = src.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
+            .filter(|e| IMPORT_EXT.contains(&e.as_str())).unwrap_or_else(|| "jpg".into());
         let dir = root(data).join("kept");
-        let dst = dir.join(format!("previous.{ext}"));
-        if fs::create_dir_all(&dir).is_ok() && fs::copy(src, &dst).is_ok() {
-            backup = Some(dst.to_string_lossy().to_string());
-        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dst = dir.join(format!("previous-{}.{ext}", seed()));
+        fs::copy(src, &dst).map_err(|e| format!("{}: {e}", tr("Не удалось сохранить прежние обои", "Could not back up the current wallpaper")))?;
+        previous.backup = Some(dst.to_string_lossy().into());
     }
-    s.previous = Some(Previous { path: cur, backup, style: get("WallpaperStyle"), tile: get("TileWallpaper") });
+    s.previous = Some(previous);
+    save(data, s)
+}
+
+fn apply_desktop(target: &Previous) -> Res<()> {
+    let (style, tile) = fit_values("fill");
+    set_style(target.style.as_deref().unwrap_or(style), target.tile.as_deref().unwrap_or(tile))?;
+    if let Some(color) = target.color.filter(|&c| c != desktop_color()) {
+        set_color(color)?;
+    }
+    spi_set(&target.path)
+}
+
+// If Windows refuses a change or saving the final state fails, put the live desktop back.
+fn change(data: &Path, s: &Saved, before: &Previous, target: &Previous) -> Res<()> {
+    if let Err(e) = apply_desktop(target).and_then(|_| save(data, s)) {
+        return match apply_desktop(before) {
+            Ok(()) => Err(e),
+            Err(rollback) => Err(format!("{e}. {}: {rollback}", tr("Не удалось вернуть фон", "Failed to restore background"))),
+        };
+    }
+    *ROTATION_ERROR.lock() = None;
+    sweep(data, s);
+    Ok(())
 }
 
 /// Deletes copies in kept/ (and the old history/ folder) that nothing points to any more.
 fn sweep(data: &Path, s: &Saved) {
-    let cur = spi_get();
+    let Ok(cur) = spi_get() else { return };
     for dir in ["history", "kept"] {
         let Ok(rd) = fs::read_dir(root(data).join(dir)) else { continue };
         for f in rd.flatten().map(|e| e.path()) {
@@ -418,12 +494,38 @@ fn keep_if_used(data: &Path, s: &mut Saved, path: &Path) -> Res<()> {
 
 fn apply(data: &Path, s: &mut Saved, id: &str) -> Res<()> {
     let path = resolve(data, id)?;
-    set_desktop(&path, &s.options.fit)?;
+    let before = snapshot()?;
+    remember(data, s, &before)?;
+    let (style, tile) = fit_values(&s.options.fit);
+    let target = Previous {
+        path: path.to_string_lossy().into(),
+        style: Some(style.into()),
+        tile: Some(tile.into()),
+        color: if owns_solid(s, &before.path) { s.previous.as_ref().and_then(|p| p.color) } else { None },
+        backup: None,
+    };
+    s.solid = None;
     s.last_id = Some(id.to_string());
     s.last_change = now();
-    save(data, s)?;
-    sweep(data, s);
-    Ok(())
+    change(data, s, &before, &target)
+}
+
+#[tauri::command]
+pub async fn wallpaper_color(app: AppHandle, color: String) -> Res<WallState> {
+    util::blocking(move || {
+        let color = parse_color(&color)?;
+        let data = data_of(&app);
+        let _g = LOCK.lock();
+        let mut s = load(&data)?;
+        let before = snapshot()?;
+        remember(&data, &mut s, &before)?;
+        s.solid = Some(color);
+        s.last_id = None;
+        s.options.auto = false;
+        let target = Previous { path: String::new(), color: Some(color), ..before.clone() };
+        change(&data, &s, &before, &target)?;
+        build_state(&data, &s)
+    }).await
 }
 
 // ---------- rotation ----------
@@ -454,51 +556,65 @@ fn seed() -> u64 {
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or([0; 8]))
 }
 
-fn next(data: &Path) -> Res<()> {
-    let _g = LOCK.lock();
-    let mut s = load(data);
-    let st = build_state(data, &s);
-    let pool: Vec<Item> = match s.options.source.as_str() {
-        "mine" => st.mine,
-        "builtin" => st.builtin,
-        _ => st.mine.into_iter().chain(st.builtin).collect(),
-    };
-    if pool.is_empty() {
-        return Err(tr("Нет обоев для смены", "No wallpapers to rotate"));
-    }
-    let last = st.current.or_else(|| s.last_id.clone());
-    let cur = last.and_then(|l| pool.iter().position(|i| i.id == l));
-    let id = pool[pick(pool.len(), cur, s.options.shuffle, seed())].id.clone();
-    apply(data, &mut s, &id)
+fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ACLineStatus == 0 }
 }
 
-/// Background rotation. Runs only in the normal (installed) mode, while the process is alive.
+fn due(s: &Saved, time: u64, login: bool, battery: bool) -> bool {
+    s.options.auto && !(s.options.pause_on_battery && battery)
+        && if s.options.interval == 0 { login } else { time.saturating_sub(s.last_change) >= u64::from(s.options.interval) * 60 }
+}
+
+fn next(data: &Path, s: &mut Saved) -> Res<()> {
+    // Rotation needs only the list of ids. Don't re-encode every thumbnail on each tick.
+    let mut ids = Vec::new();
+    if s.options.source != "builtin" {
+        ids.extend(library_files(data).into_iter().filter_map(|p| Some(format!("u:{}", p.file_name()?.to_str()?))));
+    }
+    if s.options.source != "mine" {
+        ids.extend(BUILTIN.iter().map(|b| format!("b:{}", b.key)));
+    }
+    if ids.is_empty() {
+        return Err(tr("Добавьте свои обои или выберите другую коллекцию", "Add pictures or choose another collection"));
+    }
+    let cur = s.last_id.as_ref().and_then(|last| ids.iter().position(|id| id == last));
+    let idx = pick(ids.len(), cur, s.options.shuffle, seed());
+    apply(data, s, &ids[idx])
+}
+
+/// Only in normal mode. Check the latest options under the same lock as the change,
+/// so switching rotation off (or restoring the desktop) wins over a pending tick.
 pub fn start(app: AppHandle, at_login: bool) {
     std::thread::spawn(move || {
         let data = data_of(&app);
-        {
-            let _g = LOCK.lock();
-            let mut s = load(&data);
-            capture_previous(&data, &mut s);
-            let _ = save(&data, &s);
-            sweep(&data, &s);
-        }
+        let mut login = at_login;
+        let mut paused = false;
         std::thread::sleep(Duration::from_secs(5));
-        if at_login {
-            let o = load(&data).options;
-            if o.auto && o.interval == 0 && next(&data).is_ok() {
-                let _ = app.emit("wallpaper://changed", ());
-            }
-        }
         loop {
-            std::thread::sleep(Duration::from_secs(30));
-            let s = load(&data);
-            let due = s.options.auto
-                && s.options.interval > 0
-                && now().saturating_sub(s.last_change) >= u64::from(s.options.interval) * 60;
-            if due && next(&data).is_ok() {
+            let changed = {
+                let _g = LOCK.lock();
+                let mut changed = false;
+                if let Ok(mut s) = load(&data) {
+                    let battery = s.options.pause_on_battery && on_battery();
+                    let pause = s.options.auto && battery;
+                    changed = pause != paused;
+                    paused = pause;
+                    if due(&s, now(), login, battery) {
+                        let error = next(&data, &mut s).err();
+                        let mut last = ROTATION_ERROR.lock();
+                        changed |= error.is_none() || *last != error;
+                        *last = error;
+                    }
+                    login &= pause && s.options.interval == 0;
+                }
+                changed
+            };
+            if changed {
                 let _ = app.emit("wallpaper://changed", ());
             }
+            std::thread::sleep(Duration::from_secs(30));
         }
     });
 }
@@ -510,7 +626,7 @@ pub async fn wallpaper_state(app: AppHandle) -> Res<WallState> {
     util::blocking(move || {
         let data = data_of(&app);
         let _g = LOCK.lock();
-        Ok(build_state(&data, &load(&data)))
+        build_state(&data, &load(&data)?)
     })
     .await
 }
@@ -545,9 +661,9 @@ pub async fn wallpaper_set(app: AppHandle, id: String) -> Res<WallState> {
     util::blocking(move || {
         let data = data_of(&app);
         let _g = LOCK.lock();
-        let mut s = load(&data);
+        let mut s = load(&data)?;
         apply(&data, &mut s, &id)?;
-        Ok(build_state(&data, &s))
+        build_state(&data, &s)
     })
     .await
 }
@@ -556,9 +672,10 @@ pub async fn wallpaper_set(app: AppHandle, id: String) -> Res<WallState> {
 pub async fn wallpaper_next(app: AppHandle) -> Res<WallState> {
     util::blocking(move || {
         let data = data_of(&app);
-        next(&data)?;
         let _g = LOCK.lock();
-        Ok(build_state(&data, &load(&data)))
+        let mut s = load(&data)?;
+        next(&data, &mut s)?;
+        build_state(&data, &s)
     })
     .await
 }
@@ -571,27 +688,29 @@ pub async fn wallpaper_options(app: AppHandle, options: Options) -> Res<WallStat
         }
         let data = data_of(&app);
         let _g = LOCK.lock();
-        let mut s = load(&data);
+        let mut s = load(&data)?;
         let refit = s.options.fit != options.fit;
         // Turning rotation on (or changing the interval) starts the countdown now, not in the past.
         if options.auto && (!s.options.auto || s.options.interval != options.interval) {
             s.last_change = now();
         }
-        s.options = options;
-        if refit {
-            let st = build_state(&data, &s);
-            if let Some(id) = st.current {
-                let path = resolve(&data, &id)?;
-                set_desktop(&path, &s.options.fit)?;
-            }
+        if options.auto && options.source == "mine" && library_files(&data).is_empty() {
+            return Err(tr("Сначала добавьте свои обои", "Add your pictures first"));
         }
-        save(&data, &s)?;
-        Ok(build_state(&data, &s))
+        let current = if refit { build_state(&data, &s)?.current } else { None };
+        s.options = options;
+        if let Some(id) = current {
+            apply(&data, &mut s, &id)?;
+        } else {
+            save(&data, &s)?;
+            *ROTATION_ERROR.lock() = None;
+        }
+        build_state(&data, &s)
     })
     .await
 }
 
-fn import(data: &Path, src: &Path) -> Res<(String, String)> {
+fn import(data: &Path, src: &Path) -> Res<(String, String, bool)> {
     let bad = || tr("Это не картинка", "Not an image");
     let meta = fs::metadata(src).map_err(|e| e.to_string())?;
     let ext = src.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
@@ -602,12 +721,13 @@ fn import(data: &Path, src: &Path) -> Res<(String, String)> {
         return Err(tr("Файл слишком большой", "File is too large"));
     }
     let bytes = fs::read(src).map_err(|e| e.to_string())?;
-    let img = image::load_from_memory(&bytes).map_err(|_| bad())?;
+    let format = image::guess_format(&bytes).map_err(|_| bad())?;
+    let img = image::load_from_memory_with_format(&bytes, format).map_err(|_| bad())?;
     let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
-    let keep = match ext.as_str() {
-        "jpg" | "jpeg" | "jfif" => Some("jpg"),
-        "png" => Some("png"),
-        "bmp" => Some("bmp"),
+    let keep = match format {
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Bmp => Some("bmp"),
         _ => None,
     };
     let lib = lib_dir(data);
@@ -616,7 +736,11 @@ fn import(data: &Path, src: &Path) -> Res<(String, String)> {
     fs::create_dir_all(&thumbs).map_err(|e| e.to_string())?;
     let file = format!("{hash}.{}", keep.unwrap_or("jpg"));
     let dst = lib.join(&file);
-    if !dst.is_file() {
+    let created = !dst.is_file();
+    if !created && thumbs.join(format!("{hash}.jpg")).is_file() {
+        return Ok((file, hash, false));
+    }
+    if created {
         let tmp = lib.join(format!("{hash}.tmp"));
         if keep.is_some() {
             fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
@@ -630,34 +754,72 @@ fn import(data: &Path, src: &Path) -> Res<(String, String)> {
     }
     make_thumb(&img, &thumbs.join(format!("{hash}.jpg")))?;
     let name = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| hash.clone());
-    Ok((file, name))
+    Ok((file, name, created))
+}
+
+const MAX_BATCH: usize = 200;
+
+fn check_batch(count: usize) -> Res<()> {
+    if count > MAX_BATCH {
+        return Err(tr("За раз можно добавить до 200 изображений", "Select up to 200 images at a time"));
+    }
+    if count == 0 {
+        return Err(tr("Нет поддерживаемых изображений", "No supported images found"));
+    }
+    Ok(())
+}
+
+fn folder_images(dir: &Path) -> Res<Vec<PathBuf>> {
+    if !dir.is_absolute() || !dir.is_dir() || crate::fsops::is_reparse_path(dir) {
+        return Err(tr("Выберите доступную папку с изображениями", "Choose an accessible image folder"));
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| IMPORT_EXT.contains(&ext.to_lowercase().as_str()))
+            && path.is_file() && !crate::fsops::is_reparse_path(&path) {
+            files.push(path);
+            check_batch(files.len())?;
+        }
+    }
+    check_batch(files.len())?;
+    files.sort();
+    Ok(files)
+}
+
+fn add_images(data: &Path, paths: Vec<PathBuf>) -> Res<AddResult> {
+    check_batch(paths.len())?;
+    let _g = LOCK.lock();
+    let mut s = load(data)?;
+    let (mut added, mut duplicates) = (0, 0);
+    let mut failed = Vec::new();
+    for p in paths {
+        match import(data, &p) {
+            Ok((file, name, created)) => {
+                if created {
+                    s.names.insert(file, name);
+                    added += 1;
+                } else {
+                    // A second import must not reset a name edited in the library.
+                    s.names.entry(file).or_insert(name);
+                    duplicates += 1;
+                }
+            }
+            Err(_) => failed.push(p.file_name().unwrap_or_default().to_string_lossy().to_string()),
+        }
+    }
+    save(data, &s)?;
+    Ok(AddResult { state: build_state(data, &s)?, added, duplicates, failed })
 }
 
 #[tauri::command]
 pub async fn wallpaper_add(app: AppHandle, paths: Vec<String>) -> Res<AddResult> {
-    util::blocking(move || {
-        let data = data_of(&app);
-        let mut added = 0;
-        let mut failed = vec![];
-        let mut got = vec![];
-        for p in paths.iter().take(200) {
-            match import(&data, Path::new(p)) {
-                Ok(x) => {
-                    got.push(x);
-                    added += 1;
-                }
-                Err(_) => failed.push(Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-            }
-        }
-        let _g = LOCK.lock();
-        let mut s = load(&data);
-        for (file, name) in got {
-            s.names.insert(file, name);
-        }
-        save(&data, &s)?;
-        Ok(AddResult { state: build_state(&data, &s), added, failed })
-    })
-    .await
+    util::blocking(move || add_images(&data_of(&app), paths.into_iter().map(PathBuf::from).collect())).await
+}
+
+#[tauri::command]
+pub async fn wallpaper_folder(app: AppHandle, path: String) -> Res<AddResult> {
+    util::blocking(move || add_images(&data_of(&app), folder_images(Path::new(&path))?)).await
 }
 
 /// Renames a picture in "My wallpapers" (only the shown name; the file stays as is).
@@ -674,94 +836,150 @@ pub async fn wallpaper_rename(app: AppHandle, id: String, name: String) -> Res<W
         if !lib_dir(&data).join(file).is_file() {
             return Err(tr("Обои не найдены", "Wallpaper not found"));
         }
-        let mut s = load(&data);
+        let mut s = load(&data)?;
         s.names.insert(file.to_string(), name);
         save(&data, &s)?;
-        Ok(build_state(&data, &s))
+        build_state(&data, &s)
     })
     .await
 }
 
-/// Removes a picture from the StepMaster library (our own copy; the user's original is untouched).
+// Check the entire request against the library before touching any file or the desktop.
+fn removal_files(data: &Path, ids: &[String]) -> Res<Vec<PathBuf>> {
+    let bad = || tr("Обои не найдены", "Wallpaper not found");
+    let lib = lib_dir(data);
+    if ids.is_empty() || lib.ancestors().any(crate::fsops::is_reparse_path) {
+        return Err(bad());
+    }
+    let available: std::collections::HashSet<_> = library_files(data).into_iter().collect();
+    let mut files = std::collections::BTreeSet::new();
+    for id in ids {
+        let file = id.strip_prefix("u:").filter(|f| valid_file(f)).ok_or_else(bad)?;
+        let p = lib.join(file);
+        if !available.contains(&p) {
+            return Err(bad());
+        }
+        files.insert(p);
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn remove_copies(data: &Path, s: &mut Saved, files: &[PathBuf]) -> Res<()> {
+    let thumbs = thumbs_dir(data);
+    let clean_thumbs = !crate::fsops::is_reparse_path(&thumbs);
+    for path in files {
+        keep_if_used(data, s, path)?;
+        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if clean_thumbs {
+            if let Some(stem) = path.file_stem() {
+                for suffix in [".jpg", ".view.jpg"] {
+                    let _ = fs::remove_file(thumbs.join(format!("{}{suffix}", stem.to_string_lossy())));
+                }
+            }
+        }
+        if let Some(file) = path.file_name().and_then(|n| n.to_str()) {
+            s.names.remove(file);
+            if s.last_id.as_deref().and_then(|id| id.strip_prefix("u:")) == Some(file) {
+                s.last_id = None;
+            }
+        }
+    }
+    if s.options.source == "mine" && library_files(data).is_empty() {
+        *ROTATION_ERROR.lock() = None;
+        s.options.auto = false;
+        s.options.source = "all".into();
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn wallpaper_remove(app: AppHandle, id: String) -> Res<WallState> {
+pub async fn wallpaper_remove(app: AppHandle, ids: Vec<String>) -> Res<WallState> {
     util::blocking(move || {
         let data = data_of(&app);
-        let file = id.strip_prefix("u:").filter(|f| valid_file(f)).ok_or_else(|| tr("Обои не найдены", "Wallpaper not found"))?;
         let _g = LOCK.lock();
-        let path = lib_dir(&data).join(file);
-        let mut s = load(&data);
-        let was_on_desktop = same_path(&spi_get(), &path.to_string_lossy());
-        if path.is_file() {
-            keep_if_used(&data, &mut s, &path)?;
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        let files = removal_files(&data, &ids)?;
+        let mut s = load(&data)?;
+        let current = spi_get()?;
+        if files.iter().any(|p| same_path(&current, &p.to_string_lossy())) {
+            restore(&data, &mut s, false)?;
         }
-        if let Some(stem) = path.file_stem() {
-            let _ = fs::remove_file(thumbs_dir(&data).join(format!("{}.jpg", stem.to_string_lossy())));
-            let _ = fs::remove_file(thumbs_dir(&data).join(format!("{}.view.jpg", stem.to_string_lossy())));
-        }
-        s.names.remove(file);
-        if s.last_id.as_deref() == Some(id.as_str()) {
-            s.last_id = None;
-        }
-        save(&data, &s)?;
-        // The removed picture was on the desktop: put a random StepMaster wallpaper instead.
-        if was_on_desktop {
-            let b = &BUILTIN[(seed() % BUILTIN.len() as u64) as usize];
-            apply(&data, &mut s, &format!("b:{}", b.key))?;
-        }
+        let result = remove_copies(&data, &mut s, &files);
+        save(&data, &s)?; // Also keep progress if a later file was locked.
+        result?;
         sweep(&data, &s);
-        Ok(build_state(&data, &s))
-    })
-    .await
+        build_state(&data, &s)
+    }).await
 }
 
-/// Puts back the wallpaper that was there before StepMaster changed it; rotation is switched off.
+/// Put back the last external desktop and stop rotation. A user change made
+/// outside StepMaster takes priority, including during removal.
 #[tauri::command]
 pub async fn wallpaper_restore(app: AppHandle) -> Res<WallState> {
     util::blocking(move || {
         let data = data_of(&app);
         let _g = LOCK.lock();
-        let mut s = load(&data);
-        restore(&mut s)?;
-        s.options.auto = false;
-        save(&data, &s)?;
-        sweep(&data, &s);
-        Ok(build_state(&data, &s))
-    })
-    .await
+        let mut s = load(&data)?;
+        restore(&data, &mut s, false)?;
+        build_state(&data, &s)
+    }).await
 }
 
-/// Puts back the wallpaper that was on the desktop when StepMaster started.
-/// Uninstall: if a StepMaster picture is on the desktop, put the user's own one back.
-pub fn restore_if_ours(app: &AppHandle) {
+pub fn restore_if_ours(app: &AppHandle, remove_data: bool) -> Res<()> {
     let data = data_of(app);
     let _g = LOCK.lock();
-    let mut s = load(&data);
-    if is_ours(&data, &spi_get()) && restore(&mut s).is_ok() {
-        let _ = save(&data, &s);
+    let cur = spi_get()?;
+    if !cur.is_empty() && !is_ours(&data, &cur) {
+        return Ok(());
     }
+    let mut s = load(&data)?;
+    if is_ours(&data, &cur) || owns_solid(&s, &cur) {
+        if s.previous.is_none() {
+            if !remove_data || !is_ours(&data, &cur) {
+                return Ok(());
+            }
+            // A previous restore may already point at the only surviving copy in kept/.
+            s.previous = Some(snapshot()?);
+        }
+        restore(&data, &mut s, remove_data)?;
+    }
+    Ok(())
 }
 
-fn restore(s: &mut Saved) -> Res<()> {
-    let p = s.previous.clone().ok_or_else(|| tr("Нечего возвращать", "Nothing to restore"))?;
-    let original_ok = !p.path.is_empty()
-        && Path::new(&p.path).is_file()
-        && !p.path.to_ascii_lowercase().contains("transcodedwallpaper");
-    let target = if original_ok {
-        p.path.clone()
-    } else if let Some(b) = p.backup.clone().filter(|b| Path::new(b).is_file()) {
-        b
-    } else if p.path.is_empty() {
-        String::new() // there was no picture (solid colour)
-    } else {
-        return Err(tr("Прежние обои не найдены", "Previous wallpaper not found"));
-    };
-    let (style, tile) = fit_values("fill");
-    set_style(p.style.as_deref().unwrap_or(style), p.tile.as_deref().unwrap_or(tile))?;
-    spi_set(&target)?;
+fn original_path(p: &Previous) -> Res<String> {
+    if p.path.is_empty() || (Path::new(&p.path).is_file() && !p.path.to_ascii_lowercase().contains("transcodedwallpaper")) {
+        return Ok(p.path.clone());
+    }
+    p.backup.clone().filter(|b| Path::new(b).is_file())
+        .ok_or_else(|| tr("Прежние обои не найдены", "Previous wallpaper not found"))
+}
+
+fn preserve_background(path: &Path, dir: &Path) -> Res<String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let ext = path.extension().and_then(|e| e.to_str()).filter(|e| STORED_EXT.contains(e)).unwrap_or("jpg");
+    let dst = dir.join(format!("StepMaster-{}.{ext}", seed()));
+    let mut src = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut out = fs::File::create_new(&dst).map_err(|e| e.to_string())?;
+    std::io::copy(&mut src, &mut out).map_err(|e| e.to_string())?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
+fn restore(data: &Path, s: &mut Saved, remove_data: bool) -> Res<()> {
+    let before = snapshot()?;
+    if !is_ours(data, &before.path) && !owns_solid(s, &before.path) {
+        return Err(tr("Фон уже изменён в Windows", "The background has already changed in Windows"));
+    }
+    let mut target = s.previous.clone().ok_or_else(|| tr("Нечего возвращать", "Nothing to restore"))?;
+    target.path = original_path(&target)?;
+    if remove_data && is_ours(data, &target.path) {
+        // Windows cannot keep pointing inside the data directory being removed.
+        let themes = util::env_path("APPDATA").ok_or_else(|| tr("Нет папки AppData", "Missing AppData"))?.join(r"Microsoft\Windows\Themes");
+        target.path = preserve_background(Path::new(&target.path), &themes)?;
+    }
     s.last_id = None;
-    Ok(())
+    s.solid = None;
+    s.options.auto = false;
+    s.previous = None;
+    change(data, s, &before, &target)
 }
 
 #[cfg(test)]
@@ -798,6 +1016,35 @@ mod tests {
     }
 
     #[test]
+    fn remove_only_selected_library_copies() {
+        let dir = std::env::temp_dir().join(format!("sm-bulk-{}", std::process::id()));
+        let lib = lib_dir(&dir);
+        fs::create_dir_all(&lib).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            fs::write(lib.join(name), b"copy").unwrap();
+        }
+        fs::write(dir.join("a.jpg"), b"original").unwrap();
+        ensure_builtin(&dir).unwrap();
+        let snow = resolve(&dir, "b:snow").unwrap();
+        for bad in ["b:snow", "u:../a.jpg", "u:missing.jpg"] {
+            assert!(removal_files(&dir, &["u:a.jpg".into(), bad.into()]).is_err());
+        }
+        let mut s = Saved::default();
+        s.options.source = "mine".into();
+        s.options.auto = true;
+        let files = removal_files(&dir, &["u:a.jpg".into(), "u:a.jpg".into(), "u:c.jpg".into()]).unwrap();
+        assert_eq!(files.len(), 2);
+        remove_copies(&dir, &mut s, &files).unwrap();
+        assert_eq!(library_files(&dir), vec![lib.join("b.jpg")]);
+        assert!(s.options.auto);
+        remove_copies(&dir, &mut s, &[lib.join("b.jpg")]).unwrap();
+        assert!(!s.options.auto);
+        assert!(snow.is_file());
+        assert_eq!(fs::read(dir.join("a.jpg")).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fits_map() {
         assert_eq!(fit_values("fill"), ("10", "0"));
         assert_eq!(fit_values("fit"), ("6", "0"));
@@ -806,23 +1053,70 @@ mod tests {
         assert!(!same_path("", ""));
     }
 
+    #[test]
+    fn colors_positions_and_battery() {
+        assert_eq!(parse_color("#12ABEF").unwrap(), 0xEFAB12);
+        assert_eq!(color_hex(parse_color("#09aabb").unwrap()), "#09AABB");
+        for bad in ["#aabb","000000","#-12345","#00zz33"] { assert!(parse_color(bad).is_err()); }
+        assert_eq!(fit_values("tile"), ("0","1"));
+        assert_eq!(fit_values("span"), ("22","0"));
+        let mut s: Saved = serde_json::from_str(r#"{"options":{"auto":true,"interval":1},"lastChange":1}"#).unwrap();
+        assert!(!due(&s, 60, false, false));
+        assert!(due(&s, 61, false, true));
+        s.options.pause_on_battery = true;
+        assert!(!due(&s, 61, false, true));
+        assert!(due(&s, 61, false, false));
+        s.options.interval = 0;
+        assert!(!due(&s, 90000, false, false));
+        assert!(due(&s, 61, true, false));
+        s.options.auto = false;
+        assert!(!due(&s, 61, true, false));
+    }
+
+    #[test]
+    fn folder_import_skips_nested_and_keeps_renames() {
+        let data = std::env::temp_dir().join(format!("sm-import-{}", seed()));
+        let dir = data.join("albums");
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        let image = dir.join("test.JPG");
+        fs::write(&image, BUILTIN[0].thumb).unwrap();
+        fs::write(dir.join("nested/extra.jpg"), BUILTIN[1].thumb).unwrap();
+        fs::write(dir.join("other.txt"), b"text").unwrap();
+        let files = folder_images(&dir).unwrap();
+        assert_eq!(files, vec![image.clone()]);
+        let first = add_images(&data, files.clone()).unwrap();
+        assert_eq!(first.added, 1);
+        let mut s = load(&data).unwrap();
+        *s.names.values_mut().next().unwrap() = "My name".into();
+        save(&data, &s).unwrap();
+        let again = add_images(&data, files).unwrap();
+        assert_eq!((again.added, again.duplicates), (0, 1));
+        assert_eq!(again.state.mine[0].name, "My name");
+        assert!(check_batch(201).is_err());
+        assert!(!is_ours(&data, &data.join("wallpapers2/x.jpg").to_string_lossy()));
+        let kept = preserve_background(&image, &data.join("Themes")).unwrap();
+        let previous = Previous { path: "missing.jpg".into(), backup: Some(kept.clone()), ..Previous::default() };
+        assert_eq!(original_path(&previous).unwrap(), kept);
+        assert_eq!(fs::read(kept).unwrap(), fs::read(image).unwrap());
+        fs::remove_dir_all(&data).unwrap();
+    }
+
     /// Real system: sets a built-in wallpaper, then restores the original. Run with --ignored.
     #[test]
     #[ignore]
     fn live_set_and_restore() {
         let dir = std::env::temp_dir().join("sm-wall-live");
         let mut s = Saved::default();
-        let before = spi_get();
-        capture_previous(&dir, &mut s);
+        let before = spi_get().unwrap();
         apply(&dir, &mut s, "b:cat").unwrap();
         apply(&dir, &mut s, "b:xp").unwrap();
-        let st = build_state(&dir, &s);
-        println!("before={before} now={} current={:?}", spi_get(), st.current);
+        let st = build_state(&dir, &s).unwrap();
+        println!("before={before} now={} current={:?}", spi_get().unwrap(), st.current);
         assert_eq!(st.current.as_deref(), Some("b:xp"));
         std::thread::sleep(Duration::from_secs(2));
-        assert!(build_state(&dir, &s).can_restore);
-        restore(&mut s).unwrap();
-        println!("restored={}", spi_get());
-        assert!(same_path(&spi_get(), &before) || before.is_empty());
+        assert!(build_state(&dir, &s).unwrap().can_restore);
+        restore(&dir, &mut s, false).unwrap();
+        println!("restored={}", spi_get().unwrap());
+        assert!(same_path(&spi_get().unwrap(), &before) || before.is_empty());
     }
 }

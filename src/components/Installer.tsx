@@ -12,7 +12,7 @@ type Step = (typeof STEPS)[number];
 
 /** Same rule as the backend: the program always gets its own "StepMaster" folder. */
 export function finalDir(dir: string): string {
-  const d = dir.trim().replace(/[\\/]+$/, "");
+  const d = dir.trim().replace(/^"|"$/g, "").replaceAll("/", "\\").replace(/[\\/]+$/, "");
   return /(^|\\)stepmaster$/i.test(d) ? d : `${d}\\StepMaster`;
 }
 
@@ -47,13 +47,15 @@ function LangSwitch() {
   );
 }
 
-function Frame({ children }: { children: React.ReactNode }) {
+function Frame({ children, busy }: { children: React.ReactNode; busy: boolean }) {
+  const version = useStore((s) => s.app?.version);
   const t = useT();
   const calm = useCalm();
   return (
     <div className="installer">
-      <header className="installer-bar">
+      <header className="installer-bar" inert={busy}>
         <LangSwitch />
+        {version && <span className="small faint">v{version}</span>}
         <div className="titlebar-drag" data-tauri-drag-region />
         <button className="window-btn close" aria-label={t.shell.closeWindow} onClick={() => void win.close()}>
           <X size={17} strokeWidth={1.6} />
@@ -123,7 +125,7 @@ function Setup({ state }: { state: InstallState }) {
   const current = step ? STEPS.indexOf(step) : 0;
 
   return (
-    <Frame>
+    <Frame busy={busy}>
       <h1 className="installer-title">{t.install.title}</h1>
 
       <AnimatePresence mode="wait" initial={false}>
@@ -205,10 +207,10 @@ function Uninstall() {
   };
 
   return (
-    <Frame>
+    <Frame busy={busy}>
       <h1 className="installer-title">{t.install.uTitle}</h1>
       <div className="installer-form">
-        <label className="installer-opt">
+        <label className="installer-opt" inert={busy}>
           <Checkbox checked={removeData} onChange={setRemoveData} label={t.install.uData} />
           <span>{t.install.uData}</span>
         </label>

@@ -17,15 +17,16 @@ import type {
 
 const WALL_BUILTIN: WallItem[] = (
   [
-    ["win10", "10", 2000, 1125],
-    ["win7", "7", 1920, 1200],
-    ["xp", "XP", 1920, 1200],
-    ["win11", "11", 2000, 1250],
+    ["snow", "Snow", 1672, 941],
     ["cat", "Cat", 1672, 941],
     ["iceberg", "Iceberg", 1672, 941],
     ["pinky", "Pinky", 1672, 941],
     ["backrooms", "Backrooms", 1672, 941],
     ["vi", "VI", 1672, 941],
+    ["win10", "10", 2000, 1125],
+    ["win7", "7", 1920, 1200],
+    ["xp", "XP", 1920, 1200],
+    ["win11", "11", 2000, 1250],
   ] as const
 ).map(([key, name, width, height]) => ({
   id: `b:${key}`,
@@ -39,12 +40,13 @@ const WALL_BUILTIN: WallItem[] = (
 const wall = {
   mine: [] as WallItem[],
   current: null as string | null,
+  color: null as string | null,
   changed: false,
-  options: { fit: "fill", auto: false, interval: 60, shuffle: true, source: "all" } as WallOptions,
+  options: { fit: "fill", pauseOnBattery: false, auto: false, interval: 60, shuffle: true, source: "all" } as WallOptions,
 };
 function wallState(changed = false): WallState {
   if (changed) wall.changed = true;
-  return { builtin: WALL_BUILTIN, mine: [...wall.mine], current: wall.current, options: wall.options, canRestore: wall.changed };
+  return { builtin: WALL_BUILTIN, mine: [...wall.mine], current: wall.current, options: wall.options, color: wall.color, paused: false, isLaptop: true, rotationError: null, canRestore: wall.changed };
 }
 
 type Mode = "normal" | "worst" | "empty" | "error";
@@ -171,6 +173,7 @@ const autosort = {
     bySite: [] as string[],
     windowsFolders: true,
   },
+  unavailableDirs: [],
   lastRun: 0,
   lastMoved: 0,
   totalMoved: 0,
@@ -186,7 +189,7 @@ const autosort = {
 
 const handlers: Record<string, (args: Record<string, unknown>) => unknown | Promise<unknown>> = {
   app_info: (): AppInfo => ({
-    version: "1.0.0",
+    version: "1.0.13",
     isAdmin: mode() !== "worst",
     userName: mode() === "worst" ? "Константин-Александрович Длинноимённый" : "Step",
     exePath: "C:\\Users\\Step\\Desktop\\stepmaster.exe",
@@ -243,17 +246,26 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   quit_app: () => undefined,
   // Installer screen in the browser: localStorage.setItem('sm-install', 'setup' | 'uninstall')
   wallpaper_state: () => wallState(),
+  wallpaper_color: (a) => {
+    wall.current = null;
+    wall.color = String(a.color);
+    wall.options = { ...wall.options, auto: false };
+    return wallState(true);
+  },
+  wallpaper_folder: () => handlers.wallpaper_add({ paths: ["Coast.jpg", "Lake.jpg"] }),
   wallpaper_view: async (a) => {
     await sleep(300);
     return [...wall.mine, ...WALL_BUILTIN].find((x) => x.id === a.id)?.path ?? "";
   },
   wallpaper_set: async (a) => {
     await sleep(500);
+    wall.color = null;
     wall.current = String(a.id);
     return wallState(true);
   },
   wallpaper_next: async () => {
     await sleep(400);
+    wall.color = null;
     const all = [...wall.mine, ...WALL_BUILTIN];
     const i = all.findIndex((x) => x.id === wall.current);
     wall.current = all[(i + 1) % all.length].id;
@@ -271,20 +283,30 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
       const name = (p.split(/[\\/]/).pop() ?? p).replace(/\.[^.]+$/, "");
       wall.mine.unshift({ ...src, id: `u:${Date.now()}${wall.mine.length}.jpg`, name, builtin: false });
     }
-    return { state: wallState(), added: paths.length, failed: [] };
+    return { state: wallState(), added: paths.length, duplicates: 0, failed: [] };
   },
   wallpaper_rename: (a) => {
     wall.mine = wall.mine.map((x) => (x.id === a.id ? { ...x, name: String(a.name).trim().slice(0, 60) } : x));
     return wallState();
   },
   wallpaper_remove: (a) => {
-    wall.mine = wall.mine.filter((x) => x.id !== a.id);
+    const ids = new Set(a.ids as string[]);
+    wall.mine = wall.mine.filter((x) => !ids.has(x.id));
+    if (wall.current && ids.has(wall.current)) {
+      wall.current = null;
+      wall.changed = false;
+      wall.options.auto = false;
+    }
+    if (!wall.mine.length && wall.options.source === "mine") {
+      wall.options = { ...wall.options, auto: false, source: "all" };
+    }
     return wallState();
   },
   wallpaper_restore: async () => {
     await sleep(400);
     wall.current = null;
     wall.changed = false;
+    wall.color = null;
     wall.options = { ...wall.options, auto: false };
     return wallState();
   },
