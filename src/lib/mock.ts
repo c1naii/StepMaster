@@ -37,16 +37,30 @@ const WALL_BUILTIN: WallItem[] = (
   width,
   height,
 }));
+const monitors = [
+  { id: "display1", primary: true, width: 1920, height: 1080 },
+  { id: "display2", primary: false, width: 1280, height: 1024 },
+];
+const pictures = new Map<string, string>();
 const wall = {
   mine: [] as WallItem[],
-  current: null as string | null,
   color: null as string | null,
-  changed: false,
-  options: { fit: "fill", pauseOnBattery: false, auto: false, interval: 60, shuffle: true, source: "all" } as WallOptions,
+  options: { monitor: "", fit: "fill", pauseOnBattery: false, auto: false, interval: 60, shuffle: true, source: "all" } as WallOptions,
 };
-function wallState(changed = false): WallState {
-  if (changed) wall.changed = true;
-  return { builtin: WALL_BUILTIN, mine: [...wall.mine], current: wall.current, options: wall.options, color: wall.color, paused: false, isLaptop: true, rotationError: null, canRestore: wall.changed };
+function monitorTargets() {
+  return monitors.filter((m) => !wall.options.monitor || m.id === wall.options.monitor);
+}
+function assignWall(id: string | null) {
+  for (const m of monitorTargets()) {
+    if (id) pictures.set(m.id, id);
+    else pictures.delete(m.id);
+  }
+}
+function wallState(): WallState {
+  const active = monitorTargets().map((m) => pictures.get(m.id));
+  const current = active.every((x) => x === active[0]) ? active[0] ?? null : null;
+  return { monitors, builtin: WALL_BUILTIN, mine: [...wall.mine], current, options: wall.options,
+    color: wall.color, paused: false, isLaptop: true, rotationError: null, canRestore: !!wall.color || active.some(Boolean) };
 }
 
 type Mode = "normal" | "worst" | "empty" | "error";
@@ -189,7 +203,7 @@ const autosort = {
 
 const handlers: Record<string, (args: Record<string, unknown>) => unknown | Promise<unknown>> = {
   app_info: (): AppInfo => ({
-    version: "1.0.13",
+    version: "1.0.14",
     isAdmin: mode() !== "worst",
     userName: mode() === "worst" ? "Константин-Александрович Длинноимённый" : "Step",
     exePath: "C:\\Users\\Step\\Desktop\\stepmaster.exe",
@@ -247,10 +261,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   // Installer screen in the browser: localStorage.setItem('sm-install', 'setup' | 'uninstall')
   wallpaper_state: () => wallState(),
   wallpaper_color: (a) => {
-    wall.current = null;
+    assignWall(null);
     wall.color = String(a.color);
     wall.options = { ...wall.options, auto: false };
-    return wallState(true);
+    return wallState();
   },
   wallpaper_folder: () => handlers.wallpaper_add({ paths: ["Coast.jpg", "Lake.jpg"] }),
   wallpaper_view: async (a) => {
@@ -260,16 +274,16 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   wallpaper_set: async (a) => {
     await sleep(500);
     wall.color = null;
-    wall.current = String(a.id);
-    return wallState(true);
+    assignWall(String(a.id));
+    return wallState();
   },
   wallpaper_next: async () => {
     await sleep(400);
     wall.color = null;
     const all = [...wall.mine, ...WALL_BUILTIN];
-    const i = all.findIndex((x) => x.id === wall.current);
-    wall.current = all[(i + 1) % all.length].id;
-    return wallState(true);
+    const i = all.findIndex((x) => x.id === wallState().current);
+    assignWall(all[(i + 1) % all.length].id);
+    return wallState();
   },
   wallpaper_options: (a) => {
     wall.options = a.options as WallOptions;
@@ -292,10 +306,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   wallpaper_remove: (a) => {
     const ids = new Set(a.ids as string[]);
     wall.mine = wall.mine.filter((x) => !ids.has(x.id));
-    if (wall.current && ids.has(wall.current)) {
-      wall.current = null;
-      wall.changed = false;
-      wall.options.auto = false;
+    for (const [key, id] of pictures) {
+      if (ids.has(id)) pictures.delete(key);
     }
     if (!wall.mine.length && wall.options.source === "mine") {
       wall.options = { ...wall.options, auto: false, source: "all" };
@@ -304,8 +316,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   },
   wallpaper_restore: async () => {
     await sleep(400);
-    wall.current = null;
-    wall.changed = false;
+    assignWall(null);
     wall.color = null;
     wall.options = { ...wall.options, auto: false };
     return wallState();

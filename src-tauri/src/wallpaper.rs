@@ -1,5 +1,7 @@
 //! Wallpapers: built-in StepMaster set + the user's own library, set as the desktop background,
 //! optional timed rotation (works while StepMaster lives in the tray) and restore of the original.
+mod screens;
+use screens::{Desktop, Screen, targets, managed};
 use crate::settings::write_json;
 use crate::util::{self, tr, Res};
 use crate::AppState;
@@ -59,6 +61,7 @@ static ROTATION_ERROR: Mutex<Option<String>> = Mutex::new(None);
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Options {
+    pub monitor: String,
     pub fit: String,
     pub auto: bool,
     /// Minutes between changes; 0 = once at Windows sign-in.
@@ -70,13 +73,14 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { fit: "fill".into(), auto: false, interval: 60, shuffle: true, source: "all".into(), pause_on_battery: false }
+        Self { monitor: String::new(), fit: "fill".into(), auto: false, interval: 60, shuffle: true, source: "all".into(), pause_on_battery: false }
     }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 struct Saved {
+    screens: HashMap<String, Previous>,
     options: Options,
     last_change: u64,
     last_id: Option<String>,
@@ -112,6 +116,7 @@ pub struct Item {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WallState {
+    monitors: Vec<Screen>,
     builtin: Vec<Item>,
     mine: Vec<Item>,
     current: Option<String>,
@@ -311,11 +316,23 @@ fn build_state(data: &Path, s: &Saved) -> Res<WallState> {
     ensure_builtin(data)?;
     let builtin = builtin_items(data);
     let mine = mine_items(data, &s.names);
-    let cur = spi_get()?;
-    let current = builtin.iter().chain(mine.iter()).find(|i| same_path(&i.path, &cur)).map(|i| i.id.clone());
-    let color = cur.is_empty().then(|| color_hex(desktop_color()));
-    let can_restore = s.previous.is_some() && (current.is_some() || owns_solid(s, &cur));
+    let monitors = Desktop::open().map(|d| d.list).unwrap_or_default();
+    let chosen = targets(&monitors, &s.options.monitor).unwrap_or_default();
+    let cur = if monitors.is_empty() && s.options.monitor.is_empty() {
+        Some(spi_get()?)
+    } else {
+        chosen.first().filter(|m| chosen.iter().all(|n| n.path == m.path)).map(|m| m.path.clone())
+    };
+    let current = cur.as_ref().and_then(|path| builtin.iter().chain(mine.iter())
+        .find(|i| same_path(&i.path, path)).map(|i| i.id.clone()));
+    let color = cur.as_deref().filter(|p| p.is_empty()).map(|_| color_hex(desktop_color()));
+    let can_restore = if monitors.is_empty() {
+        s.previous.is_some() && (current.is_some() || cur.is_some_and(|p| owns_solid(s, &p)))
+    } else {
+        chosen.iter().any(|m| (s.previous.is_some() || s.screens.contains_key(&m.id)) && managed(data, s, m))
+    };
     Ok(WallState {
+        monitors,
         builtin, mine, current, options: s.options.clone(), can_restore, color,
         is_laptop: crate::games::is_laptop(),
         paused: s.options.auto && s.options.pause_on_battery && on_battery(),
@@ -424,6 +441,11 @@ fn remember(data: &Path, s: &mut Saved, current: &Previous) -> Res<()> {
     if s.previous.is_some() && (is_ours(data, &current.path) || owns_solid(s, &current.path)) {
         return Ok(());
     }
+    s.previous = Some(backup(data, current)?);
+    save(data, s)
+}
+
+fn backup(data: &Path, current: &Previous) -> Res<Previous> {
     let mut previous = current.clone();
     if !current.path.is_empty() {
         let src = Path::new(&current.path);
@@ -435,8 +457,7 @@ fn remember(data: &Path, s: &mut Saved, current: &Previous) -> Res<()> {
         fs::copy(src, &dst).map_err(|e| format!("{}: {e}", tr("Не удалось сохранить прежние обои", "Could not back up the current wallpaper")))?;
         previous.backup = Some(dst.to_string_lossy().into());
     }
-    s.previous = Some(previous);
-    save(data, s)
+    Ok(previous)
 }
 
 fn apply_desktop(target: &Previous) -> Res<()> {
@@ -464,12 +485,14 @@ fn change(data: &Path, s: &Saved, before: &Previous, target: &Previous) -> Res<(
 /// Deletes copies in kept/ (and the old history/ folder) that nothing points to any more.
 fn sweep(data: &Path, s: &Saved) {
     let Ok(cur) = spi_get() else { return };
+    let Ok(desktop) = Desktop::open() else { return };
     for dir in ["history", "kept"] {
         let Ok(rd) = fs::read_dir(root(data).join(dir)) else { continue };
         for f in rd.flatten().map(|e| e.path()) {
             let p = f.to_string_lossy().to_string();
             let used = same_path(&p, &cur)
-                || s.previous.as_ref().is_some_and(|h| same_path(&h.path, &p) || h.backup.as_deref().is_some_and(|b| same_path(b, &p)));
+                || desktop.list.iter().any(|m| same_path(&p, &m.path))
+                || s.previous.iter().chain(s.screens.values()).any(|h| same_path(&h.path, &p) || h.backup.as_deref().is_some_and(|b| same_path(b, &p)));
             if !used {
                 let _ = fs::remove_file(&f);
             }
@@ -480,20 +503,22 @@ fn sweep(data: &Path, s: &Saved) {
 /// Before a library picture is deleted: if "Restore" points to it, keep a copy so Restore still works.
 fn keep_if_used(data: &Path, s: &mut Saved, path: &Path) -> Res<()> {
     let p = path.to_string_lossy().to_string();
-    let Some(prev) = s.previous.as_mut() else { return Ok(()) };
-    if !same_path(&prev.path, &p) {
-        return Ok(());
-    }
+    let mut uses = s.previous.iter_mut().chain(s.screens.values_mut()).filter(|prev| same_path(&prev.path, &p)).peekable();
+    if uses.peek().is_none() { return Ok(()); }
     let dir = root(data).join("kept");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let kept = dir.join(path.file_name().ok_or_else(|| tr("Обои не найдены", "Wallpaper not found"))?);
     fs::copy(path, &kept).map_err(|e| e.to_string())?;
-    prev.path = kept.to_string_lossy().to_string();
+    for prev in uses { prev.path = kept.to_string_lossy().to_string(); }
     Ok(())
 }
 
 fn apply(data: &Path, s: &mut Saved, id: &str) -> Res<()> {
     let path = resolve(data, id)?;
+    if let Some(d) = screens::multiple(s)? {
+        screens::apply_to(data, s, &d, Some((id, &path)), None)?;
+        return Ok(());
+    }
     let before = snapshot()?;
     remember(data, s, &before)?;
     let (style, tile) = fit_values(&s.options.fit);
@@ -517,6 +542,10 @@ pub async fn wallpaper_color(app: AppHandle, color: String) -> Res<WallState> {
         let data = data_of(&app);
         let _g = LOCK.lock();
         let mut s = load(&data)?;
+        if let Some(d) = screens::multiple(&s)? {
+            screens::apply_to(&data, &mut s, &d, None, Some(color))?;
+            return build_state(&data, &s);
+        }
         let before = snapshot()?;
         remember(&data, &mut s, &before)?;
         s.solid = Some(color);
@@ -579,7 +608,19 @@ fn next(data: &Path, s: &mut Saved) -> Res<()> {
     if ids.is_empty() {
         return Err(tr("Добавьте свои обои или выберите другую коллекцию", "Add pictures or choose another collection"));
     }
-    let cur = s.last_id.as_ref().and_then(|last| ids.iter().position(|id| id == last));
+    let mut cur = s.last_id.as_ref().and_then(|last| ids.iter().position(|id| id == last));
+    if cur.is_none() && !s.options.monitor.is_empty() {
+        let d = Desktop::open()?;
+        let active = &targets(&d.list, &s.options.monitor)?[0].path;
+        cur = ids.iter().position(|id| {
+            let path = if let Some(name) = id.strip_prefix("u:") {
+                lib_dir(data).join(name)
+            } else {
+                root(data).join("builtin").join(format!("{}.jpg", &id[2..]))
+            };
+            same_path(active, &path.to_string_lossy())
+        });
+    }
     let idx = pick(ids.len(), cur, s.options.shuffle, seed());
     apply(data, s, &ids[idx])
 }
@@ -689,7 +730,16 @@ pub async fn wallpaper_options(app: AppHandle, options: Options) -> Res<WallStat
         let data = data_of(&app);
         let _g = LOCK.lock();
         let mut s = load(&data)?;
-        let refit = s.options.fit != options.fit;
+        let switched = s.options.monitor != options.monitor;
+        if !options.monitor.is_empty() {
+            targets(&Desktop::open()?.list, &options.monitor)?;
+            if options.fit == "span" { return Err(tr("Выберите все мониторы", "Select all monitors")); }
+        }
+        if switched {
+            s.last_change = now();
+            s.last_id = None;
+        }
+        let refit = !switched && s.options.fit != options.fit;
         // Turning rotation on (or changing the interval) starts the countdown now, not in the past.
         if options.auto && (!s.options.auto || s.options.interval != options.interval) {
             s.last_change = now();
@@ -899,9 +949,16 @@ pub async fn wallpaper_remove(app: AppHandle, ids: Vec<String>) -> Res<WallState
         let _g = LOCK.lock();
         let files = removal_files(&data, &ids)?;
         let mut s = load(&data)?;
-        let current = spi_get()?;
-        if files.iter().any(|p| same_path(&current, &p.to_string_lossy())) {
-            restore(&data, &mut s, false)?;
+        if let Some(d) = screens::multiple(&s)? {
+            let affected: Vec<_> = d.list.iter().filter(|m| files.iter().any(|p| same_path(&m.path, &p.to_string_lossy()))).collect();
+            if !affected.is_empty() {
+                screens::restore_on(&data, &mut s, &d, &affected, false)?;
+            }
+        } else {
+            let current = spi_get()?;
+            if files.iter().any(|p| same_path(&current, &p.to_string_lossy())) {
+                restore(&data, &mut s, false)?;
+            }
         }
         let result = remove_copies(&data, &mut s, &files);
         save(&data, &s)?; // Also keep progress if a later file was locked.
@@ -927,11 +984,16 @@ pub async fn wallpaper_restore(app: AppHandle) -> Res<WallState> {
 pub fn restore_if_ours(app: &AppHandle, remove_data: bool) -> Res<()> {
     let data = data_of(app);
     let _g = LOCK.lock();
+    let mut s = load(&data)?;
+    if let Some(d) = screens::multiple(&s)? {
+        let ours: Vec<_> = d.list.iter().filter(|m| managed(&data, &s, m)).collect();
+        if ours.is_empty() { return Ok(()); }
+        return screens::restore_on(&data, &mut s, &d, &ours, remove_data);
+    }
     let cur = spi_get()?;
     if !cur.is_empty() && !is_ours(&data, &cur) {
         return Ok(());
     }
-    let mut s = load(&data)?;
     if is_ours(&data, &cur) || owns_solid(&s, &cur) {
         if s.previous.is_none() {
             if !remove_data || !is_ours(&data, &cur) {
@@ -964,6 +1026,11 @@ fn preserve_background(path: &Path, dir: &Path) -> Res<String> {
 }
 
 fn restore(data: &Path, s: &mut Saved, remove_data: bool) -> Res<()> {
+    if let Some(d) = screens::multiple(s)? {
+        let chosen = targets(&d.list, &s.options.monitor)?;
+        let ours: Vec<_> = chosen.into_iter().filter(|m| managed(data, s, m)).collect();
+        return screens::restore_on(data, s, &d, &ours, remove_data);
+    }
     let before = snapshot()?;
     if !is_ours(data, &before.path) && !owns_solid(s, &before.path) {
         return Err(tr("Фон уже изменён в Windows", "The background has already changed in Windows"));

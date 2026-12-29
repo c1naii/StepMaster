@@ -893,6 +893,11 @@ export const es: Dict = {
     honest: "Sin milagros: la mejora depende de tu PC. Todo se revierte con un botón.",
   },
   wallpapers: {
+    monitor: "Monitor",
+    allMonitors: "Todos los monitores",
+    primary: "principal",
+    disconnected: "Monitor desconectado",
+    monitorHint: "El fondo y la rotación se aplican a la selección. La posición es común a todos.",
     select: "Seleccionar",
     selectAll: "Seleccionar todo",
     clearSelection: "Deseleccionar todo",

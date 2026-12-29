@@ -893,6 +893,11 @@ export const en: Dict = {
     honest: "No miracles: the gain depends on your PC. Everything reverts with one button.",
   },
   wallpapers: {
+    monitor: "Monitor",
+    allMonitors: "All monitors",
+    primary: "primary",
+    disconnected: "Monitor disconnected",
+    monitorHint: "Pictures and rotation apply to the selected display. Position is shared across displays.",
     select: "Select",
     selectAll: "Select all",
     clearSelection: "Deselect all",

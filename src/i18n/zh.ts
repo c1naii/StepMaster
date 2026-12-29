@@ -893,6 +893,11 @@ export const zh: Dict = {
     honest: "没有奇迹：提升多少取决于你的电脑。一键即可全部还原。",
   },
   wallpapers: {
+    monitor: "显示器",
+    allMonitors: "所有显示器",
+    primary: "主显示器",
+    disconnected: "显示器已断开",
+    monitorHint: "壁纸和自动切换应用于所选显示器。所有显示器共用位置设置。",
     select: "选择",
     selectAll: "全选",
     clearSelection: "取消全选",

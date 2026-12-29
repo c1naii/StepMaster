@@ -893,6 +893,11 @@ export const fr: Dict = {
     honest: "Pas de miracle : le gain dépend de votre PC. Tout se rétablit d'un bouton.",
   },
   wallpapers: {
+    monitor: "Écran",
+    allMonitors: "Tous les écrans",
+    primary: "principal",
+    disconnected: "Écran déconnecté",
+    monitorHint: "Le fond et le diaporama ciblent la sélection. La position est commune à tous les écrans.",
     select: "Sélectionner",
     selectAll: "Tout sélectionner",
     clearSelection: "Tout désélectionner",

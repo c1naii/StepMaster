@@ -524,6 +524,7 @@ export interface WallItem {
   height: number;
 }
 export interface WallOptions {
+  monitor: string;
   fit: "fill" | "fit" | "stretch" | "center" | "span" | "tile";
   pauseOnBattery: boolean;
   auto: boolean;
@@ -533,6 +534,7 @@ export interface WallOptions {
   source: "all" | "mine" | "builtin";
 }
 export interface WallState {
+  monitors: { id: string; width: number; height: number; primary: boolean }[];
   builtin: WallItem[];
   mine: WallItem[];
   current: string | null;

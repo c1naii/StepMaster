@@ -893,6 +893,11 @@ export const de: Dict = {
     honest: "Keine Wunder: Der Gewinn hängt von Ihrem PC ab. Alles lässt sich mit einer Taste zurücksetzen.",
   },
   wallpapers: {
+    monitor: "Monitor",
+    allMonitors: "Alle Monitore",
+    primary: "primär",
+    disconnected: "Monitor getrennt",
+    monitorHint: "Bild und Bildwechsel gelten für die Auswahl. Die Position gilt für alle Monitore.",
     select: "Auswählen",
     selectAll: "Alle auswählen",
     clearSelection: "Auswahl aufheben",

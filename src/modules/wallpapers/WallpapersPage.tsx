@@ -88,6 +88,16 @@ export function WallpapersPage() {
     }
   };
 
+  useEffect(() => {
+    const refresh = () => { if (!busy) void reloadRef.current(); };
+    window.addEventListener("focus", refresh);
+    navigator.mediaDevices?.addEventListener("devicechange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      navigator.mediaDevices?.removeEventListener("devicechange", refresh);
+    };
+  }, [busy]);
+
   const setWall = (it: WallItem) =>
     run(it.id, () => api.wallpaperSet(it.id), w.setDone);
 
@@ -268,7 +278,7 @@ export function WallpapersPage() {
             className={`wp-plus${active ? " on" : ""}`}
             title={active ? w.active : w.setNow}
             aria-label={active ? w.active : w.setNow}
-            disabled={!!busy && !setting}
+            disabled={disconnected || (!!busy && !setting)}
             onClick={() => !active && setWall(it)}
           >
             {setting ? (
@@ -285,7 +295,8 @@ export function WallpapersPage() {
   };
 
   const o = data?.options;
-  const background = mode ?? (data?.color ? "solid" : "picture");
+  const disconnected = !!o?.monitor && !data?.monitors.some((m) => m.id === o.monitor);
+  const background = o?.monitor ? "picture" : mode ?? (data?.color ? "solid" : "picture");
   const mine = data?.mine ?? [];
   const builtin = data?.builtin ?? [];
   const selected = mine.filter((item) => selection?.has(item.id));
@@ -314,7 +325,7 @@ export function WallpapersPage() {
             ) : null}
             <button
               className="btn btn-secondary"
-              disabled={!!busy || !data}
+              disabled={!!busy || !data || disconnected}
               onClick={() => run("next", api.wallpaperNext)}
             >
               {busy === "next" ? <Spinner size={16} /> : <Shuffle size={16} />}
@@ -331,17 +342,40 @@ export function WallpapersPage() {
           <section className="card wp-settings" aria-busy={!!busy}>
             {o && data ? (
               <>
+                {(data.monitors.length > 1 || !!o.monitor) && (
+                  <div className="wp-row">
+                    <div className="cell-main">
+                      <div className="wp-label">{w.monitor}</div>
+                      <div className="wp-hint">{w.monitorHint}</div>
+                    </div>
+                    <select aria-label={w.monitor} className="select" value={o.monitor} disabled={!!busy}
+                      onChange={(e) => {
+                        const monitor = e.target.value;
+                        setMode("picture");
+                        setOpt({ monitor, fit: monitor && o.fit === "span" ? "fill" : o.fit });
+                      }}>
+                      <option value="">{w.allMonitors}</option>
+                      {disconnected && <option disabled value={o.monitor}>{w.disconnected}</option>}
+                      {data.monitors.map((m, i) => (
+                        <option key={m.id} value={m.id}>
+                          {w.monitor} {i + 1} · {m.width}×{m.height}{m.primary ? " (" + w.primary + ")" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div className="wp-row">
-                  <div inert={!!busy}>
+                  {o.monitor ? <span className="wp-label">{w.picture}</span> : <div inert={!!busy}>
                     <Tabs value={background} onChange={setMode}
                       items={[{ id: "picture", label: w.picture }, { id: "solid", label: w.solid }]} />
-                  </div>
+                  </div>}
                   {background === "picture" &&
                     <label className="row" style={{ gap: 12 }}>
                       {w.fit}
                       <select className="select" value={o.fit} disabled={!!busy}
                         onChange={(e) => setOpt({ fit: e.target.value as WallOptions["fit"] })}>
                         {Object.entries({ fill: w.fitFill, fit: w.fitFit, stretch: w.fitStretch, center: w.fitCenter, tile: w.fitTile, span: w.fitSpan })
+                          .filter(([id]) => !o.monitor || id !== "span")
                           .map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                       </select>
                     </label>}
