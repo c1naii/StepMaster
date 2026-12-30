@@ -1,6 +1,8 @@
 //! Wallpapers: built-in StepMaster set + the user's own library, set as the desktop background,
 //! optional timed rotation (works while StepMaster lives in the tray) and restore of the original.
+mod crop;
 mod screens;
+use crop::Crop;
 use screens::{Desktop, Screen, targets, managed};
 use crate::settings::write_json;
 use crate::util::{self, tr, Res};
@@ -80,6 +82,7 @@ impl Default for Options {
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 struct Saved {
+    crops: HashMap<String, Crop>,
     screens: HashMap<String, Previous>,
     options: Options,
     last_change: u64,
@@ -116,6 +119,7 @@ pub struct Item {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WallState {
+    crops: HashMap<String, Crop>,
     monitors: Vec<Screen>,
     builtin: Vec<Item>,
     mine: Vec<Item>,
@@ -323,8 +327,15 @@ fn build_state(data: &Path, s: &Saved) -> Res<WallState> {
     } else {
         chosen.first().filter(|m| chosen.iter().all(|n| n.path == m.path)).map(|m| m.path.clone())
     };
-    let current = cur.as_ref().and_then(|path| builtin.iter().chain(mine.iter())
-        .find(|i| same_path(&i.path, path)).map(|i| i.id.clone()));
+    let current = builtin.iter().chain(mine.iter()).find(|item| {
+        let source = Path::new(&item.path);
+        let matches = |path: &str| crop::current(data, source, s, path);
+        if chosen.is_empty() {
+            cur.as_deref().is_some_and(matches)
+        } else {
+            chosen.iter().all(|m| matches(&m.path))
+        }
+    }).map(|item| item.id.clone());
     let color = cur.as_deref().filter(|p| p.is_empty()).map(|_| color_hex(desktop_color()));
     let can_restore = if monitors.is_empty() {
         s.previous.is_some() && (current.is_some() || cur.is_some_and(|p| owns_solid(s, &p)))
@@ -332,6 +343,7 @@ fn build_state(data: &Path, s: &Saved) -> Res<WallState> {
         chosen.iter().any(|m| (s.previous.is_some() || s.screens.contains_key(&m.id)) && managed(data, s, m))
     };
     Ok(WallState {
+        crops: s.crops.clone(),
         monitors,
         builtin, mine, current, options: s.options.clone(), can_restore, color,
         is_laptop: crate::games::is_laptop(),
@@ -482,13 +494,20 @@ fn change(data: &Path, s: &Saved, before: &Previous, target: &Previous) -> Res<(
     Ok(())
 }
 
-/// Deletes copies in kept/ (and the old history/ folder) that nothing points to any more.
+/// Discard obsolete backups and rendered frames, keeping every active screen.
 fn sweep(data: &Path, s: &Saved) {
     let Ok(cur) = spi_get() else { return };
     let Ok(desktop) = Desktop::open() else { return };
-    for dir in ["history", "kept"] {
-        let Ok(rd) = fs::read_dir(root(data).join(dir)) else { continue };
+    for dir in ["history", "kept", "crops"] {
+        let folder = root(data).join(dir);
+        if folder.ancestors().any(crate::fsops::is_reparse_path) { continue; }
+        let Ok(rd) = fs::read_dir(folder) else { continue };
         for f in rd.flatten().map(|e| e.path()) {
+            if dir == "crops" && !f.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                name.ends_with(".png") && name.split('.').next().is_some_and(|stem| {
+                    stem.len() == 16 && stem.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+            }) { continue; }
             let p = f.to_string_lossy().to_string();
             let used = same_path(&p, &cur)
                 || desktop.list.iter().any(|m| same_path(&p, &m.path))
@@ -519,6 +538,11 @@ fn apply(data: &Path, s: &mut Saved, id: &str) -> Res<()> {
         screens::apply_to(data, s, &d, Some((id, &path)), None)?;
         return Ok(());
     }
+    let path = if let Some(&c) = id.strip_prefix("u:").and_then(|f| s.crops.get(f)) {
+        let d = Desktop::open()?;
+        let m = targets(&d.list, &s.options.monitor)?[0];
+        crop::rendered(data, &path, c, m.width as u32, m.height as u32)?
+    } else { path };
     let before = snapshot()?;
     remember(data, s, &before)?;
     let (style, tile) = fit_values(&s.options.fit);
@@ -618,7 +642,7 @@ fn next(data: &Path, s: &mut Saved) -> Res<()> {
             } else {
                 root(data).join("builtin").join(format!("{}.jpg", &id[2..]))
             };
-            same_path(active, &path.to_string_lossy())
+            crop::matches(data, &path, active)
         });
     }
     let idx = pick(ids.len(), cur, s.options.shuffle, seed());
@@ -695,6 +719,30 @@ pub async fn wallpaper_view(app: AppHandle, id: String) -> Res<String> {
         Ok(data_url(&view))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn wallpaper_crop(app: AppHandle, id: String, crop: Option<Crop>, monitor: String) -> Res<WallState> {
+    util::blocking(move || {
+        let data = data_of(&app);
+        let _g = LOCK.lock();
+        let mut s = load(&data)?;
+        if monitor != s.options.monitor {
+            return Err(tr("Выбран другой монитор", "Monitor selection changed"));
+        }
+        let original = s.crops.clone();
+        crop::update(&mut s, &id, crop)?;
+        if let Err(e) = apply(&data, &mut s, &id) {
+            // Applying a wallpaper can persist a restore point before Windows accepts it.
+            let mut saved = load(&data)?;
+            if saved.crops != original {
+                saved.crops = original;
+                save(&data, &saved)?;
+            }
+            return Err(e);
+        }
+        build_state(&data, &s)
+    }).await
 }
 
 #[tauri::command]
@@ -929,6 +977,7 @@ fn remove_copies(data: &Path, s: &mut Saved, files: &[PathBuf]) -> Res<()> {
         }
         if let Some(file) = path.file_name().and_then(|n| n.to_str()) {
             s.names.remove(file);
+            s.crops.remove(file);
             if s.last_id.as_deref().and_then(|id| id.strip_prefix("u:")) == Some(file) {
                 s.last_id = None;
             }
@@ -950,13 +999,13 @@ pub async fn wallpaper_remove(app: AppHandle, ids: Vec<String>) -> Res<WallState
         let files = removal_files(&data, &ids)?;
         let mut s = load(&data)?;
         if let Some(d) = screens::multiple(&s)? {
-            let affected: Vec<_> = d.list.iter().filter(|m| files.iter().any(|p| same_path(&m.path, &p.to_string_lossy()))).collect();
+            let affected: Vec<_> = d.list.iter().filter(|m| files.iter().any(|p| crop::matches(&data, p, &m.path))).collect();
             if !affected.is_empty() {
                 screens::restore_on(&data, &mut s, &d, &affected, false)?;
             }
         } else {
             let current = spi_get()?;
-            if files.iter().any(|p| same_path(&current, &p.to_string_lossy())) {
+            if files.iter().any(|p| crop::matches(&data, p, &current)) {
                 restore(&data, &mut s, false)?;
             }
         }

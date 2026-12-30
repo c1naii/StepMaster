@@ -893,6 +893,13 @@ export const de: Dict = {
     honest: "Keine Wunder: Der Gewinn hängt von Ihrem PC ab. Alles lässt sich mit einer Taste zurücksetzen.",
   },
   wallpapers: {
+    crop: "Zuschneiden",
+    zoom: "Zoom",
+    cropHint: "Zum Verschieben ziehen, zum Zoomen scrollen",
+    cropReset: "Zurücksetzen",
+    cropSave: "Speichern und anwenden",
+    cropDefault: "Speichern stellt die normale Position wieder her",
+    cropPreview: "Vorschau",
     monitor: "Monitor",
     allMonitors: "Alle Monitore",
     primary: "primär",

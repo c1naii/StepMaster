@@ -10,6 +10,7 @@ import type {
   ProgramInfo,
   Settings,
   StartupItem,
+  WallCrop,
   WallItem,
   WallOptions,
   WallState,
@@ -38,9 +39,10 @@ const WALL_BUILTIN: WallItem[] = (
   height,
 }));
 const monitors = [
-  { id: "display1", primary: true, width: 1920, height: 1080 },
-  { id: "display2", primary: false, width: 1280, height: 1024 },
+  { id: "display1", left: 0, top: 0, primary: true, width: 1920, height: 1080 },
+  { id: "display2", left: 1920, top: 0, primary: false, width: 1280, height: 1024 },
 ];
+const crops: Record<string, WallCrop> = {};
 const pictures = new Map<string, string>();
 const wall = {
   mine: [] as WallItem[],
@@ -59,7 +61,7 @@ function assignWall(id: string | null) {
 function wallState(): WallState {
   const active = monitorTargets().map((m) => pictures.get(m.id));
   const current = active.every((x) => x === active[0]) ? active[0] ?? null : null;
-  return { monitors, builtin: WALL_BUILTIN, mine: [...wall.mine], current, options: wall.options,
+  return { monitors, crops: { ...crops }, builtin: WALL_BUILTIN, mine: [...wall.mine], current, options: wall.options,
     color: wall.color, paused: false, isLaptop: true, rotationError: null, canRestore: !!wall.color || active.some(Boolean) };
 }
 
@@ -203,7 +205,7 @@ const autosort = {
 
 const handlers: Record<string, (args: Record<string, unknown>) => unknown | Promise<unknown>> = {
   app_info: (): AppInfo => ({
-    version: "1.0.14",
+    version: "1.0.15",
     isAdmin: mode() !== "worst",
     userName: mode() === "worst" ? "Константин-Александрович Длинноимённый" : "Step",
     exePath: "C:\\Users\\Step\\Desktop\\stepmaster.exe",
@@ -271,6 +273,13 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
     await sleep(300);
     return [...wall.mine, ...WALL_BUILTIN].find((x) => x.id === a.id)?.path ?? "";
   },
+  wallpaper_crop: (a) => {
+    const id = String(a.id);
+    if (!wall.mine.some((x) => x.id === id)) throw new Error("Wallpaper not found");
+    if (a.crop) crops[id.slice(2)] = a.crop as WallCrop;
+    else delete crops[id.slice(2)];
+    return handlers.wallpaper_set(a);
+  },
   wallpaper_set: async (a) => {
     await sleep(500);
     wall.color = null;
@@ -305,6 +314,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown | Prom
   },
   wallpaper_remove: (a) => {
     const ids = new Set(a.ids as string[]);
+    for (const id of ids) delete crops[id.slice(2)];
     wall.mine = wall.mine.filter((x) => !ids.has(x.id));
     for (const [key, id] of pictures) {
       if (ids.has(id)) pictures.delete(key);

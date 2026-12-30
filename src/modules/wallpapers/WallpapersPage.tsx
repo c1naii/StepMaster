@@ -1,5 +1,6 @@
 import {
   Check,
+  Crop,
   ChevronLeft,
   ChevronRight,
   ImagePlus,
@@ -25,6 +26,7 @@ import {
   notify,
   useCalm,
 } from "../../components/ui";
+import { CropEditor } from "./CropEditor";
 import { fmt, useT } from "../../i18n";
 import { ask } from "../../lib/store";
 import { api, isTauri, on, pickImages, pickPath } from "../../lib/api";
@@ -42,6 +44,7 @@ export function WallpapersPage() {
   const data = st.data;
   const [selection, setSelection] = useState<Set<string> | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [cropping, setCropping] = useState<WallItem | null>(null);
   const [view, setView] = useState<{ list: WallItem[]; index: number } | null>(
     null,
   );
@@ -248,6 +251,13 @@ export function WallpapersPage() {
             <span className="wp-name">{it.name}</span>
             {active ? <span className="wp-badge">{w.active}</span> : null}
           </div>
+        )}
+        {!picking && !it.builtin && edit?.id !== it.id && (
+          <button className={"wp-edit wp-crop" + (data?.crops[it.id.slice(2)] ? " saved" : "")}
+            title={w.crop} aria-label={w.crop} disabled={!!busy || disconnected}
+            onClick={() => setCropping(it)}>
+            <Crop size={15} />
+          </button>
         )}
         {!picking && !it.builtin && edit?.id !== it.id ? (
           <button
@@ -509,6 +519,15 @@ export function WallpapersPage() {
       {createPortal(
         <>
           <AnimatePresence>
+            {cropping && data && (
+              <CropEditor key={cropping.id} item={cropping} data={data} busy={!!busy}
+                close={() => setCropping(null)}
+                save={(crop) => run("crop", async () => {
+                  const updated = await api.wallpaperCrop(cropping.id, crop, data.options.monitor);
+                  setCropping(null);
+                  return updated;
+                }, w.setDone)} />
+            )}
             {view && data ? (
               <Viewer
                 key="viewer"
@@ -518,6 +537,7 @@ export function WallpapersPage() {
                 busy={busy}
                 onIndex={(index) => setView({ ...view, index })}
                 onClose={() => setView(null)}
+                onCrop={(item) => { setView(null); setCropping(item); }}
                 onSet={(it) => void setWall(it)}
               />
             ) : null}
@@ -554,6 +574,7 @@ function Viewer({
   onIndex,
   onClose,
   onSet,
+  onCrop,
 }: {
   list: WallItem[];
   index: number;
@@ -561,6 +582,7 @@ function Viewer({
   busy: string | null;
   onIndex: (i: number) => void;
   onClose: () => void;
+  onCrop: (it: WallItem) => void;
   onSet: (it: WallItem) => void;
 }) {
   const t = useT();
@@ -682,6 +704,11 @@ function Viewer({
               </div>
             ) : null}
           </div>
+          {!it.builtin && (
+            <button className="btn btn-secondary" disabled={!!busy} onClick={() => onCrop(it)}>
+              <Crop size={16} />{w.crop}
+            </button>
+          )}
           <button
             className="btn btn-primary"
             disabled={active || !!busy}

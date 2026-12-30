@@ -893,6 +893,13 @@ export const fr: Dict = {
     honest: "Pas de miracle : le gain dépend de votre PC. Tout se rétablit d'un bouton.",
   },
   wallpapers: {
+    crop: "Recadrer",
+    zoom: "Zoom",
+    cropHint: "Faites glisser pour déplacer et utilisez la molette pour zoomer",
+    cropReset: "Réinitialiser",
+    cropSave: "Enregistrer et appliquer",
+    cropDefault: "Enregistrer rétablira la position normale",
+    cropPreview: "Aperçu",
     monitor: "Écran",
     allMonitors: "Tous les écrans",
     primary: "principal",

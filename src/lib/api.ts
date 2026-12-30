@@ -36,7 +36,7 @@ import type {
   WingetHit,
   WifiProfile,
 } from "./types";
-import type { AutoSortOptions, AutoSortState, SiteSeen, DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallState, WhatsNew, WifiAnalysis } from "./types";
+import type { AutoSortOptions, AutoSortState, SiteSeen, DisplayInfo, JournalEntry, StoppableOp, UpdateNotes, WallAddResult, WallOptions, WallCrop, WallState, WhatsNew, WifiAnalysis } from "./types";
 import { mock } from "./mock";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -191,6 +191,8 @@ export const api = {
   gpuPrefSet: (exe: string, pref: number) => call<void>("gpu_pref_set", { exe, pref }),
   gpuPrefRemove: (exe: string) => call<void>("gpu_pref_remove", { exe }),
   wallpaperState: () => call<WallState>("wallpaper_state"),
+  wallpaperCrop: (id: string, crop: WallCrop | null, monitor: string) =>
+    call<WallState>("wallpaper_crop", { id, crop, monitor }),
   wallpaperSet: (id: string) => call<WallState>("wallpaper_set", { id }),
   wallpaperColor: (color: string) => call<WallState>("wallpaper_color", { color }),
   wallpaperFolder: (path: string) => call<WallAddResult>("wallpaper_folder", { path }),

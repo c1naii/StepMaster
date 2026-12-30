@@ -893,6 +893,13 @@ export const zh: Dict = {
     honest: "没有奇迹：提升多少取决于你的电脑。一键即可全部还原。",
   },
   wallpapers: {
+    crop: "裁剪",
+    zoom: "缩放",
+    cropHint: "拖动移动图片，滚轮缩放",
+    cropReset: "重置",
+    cropSave: "保存并应用",
+    cropDefault: "保存后将恢复默认布局",
+    cropPreview: "预览",
     monitor: "显示器",
     allMonitors: "所有显示器",
     primary: "主显示器",

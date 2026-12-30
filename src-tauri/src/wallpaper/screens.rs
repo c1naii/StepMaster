@@ -9,8 +9,10 @@ use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WAL
 #[derive(Clone, Serialize)]
 pub(super) struct Screen {
     pub id: String,
-    width: i32,
-    height: i32,
+    pub width: i32,
+    pub height: i32,
+    pub left: i32,
+    pub top: i32,
     primary: bool,
     #[serde(skip)]
     pub path: String,
@@ -94,6 +96,8 @@ impl Desktop {
                     id,
                     path,
                     primary: rect.left == 0 && rect.top == 0,
+                    left: rect.left,
+                    top: rect.top,
                     width: rect.right - rect.left,
                     height: rect.bottom - rect.top,
                 });
@@ -206,6 +210,28 @@ pub(super) fn apply_to(
             "Select all monitors to set a color",
         ));
     }
+    let mut frames = Vec::new();
+    if let Some((key, source)) = picture {
+        if let Some(&crop) = key.strip_prefix("u:").and_then(|file| s.crops.get(file)) {
+            if s.options.fit == "span" {
+                let width = chosen.iter().map(|m| m.left + m.width).max().unwrap()
+                    - chosen.iter().map(|m| m.left).min().unwrap();
+                let height = chosen.iter().map(|m| m.top + m.height).max().unwrap()
+                    - chosen.iter().map(|m| m.top).min().unwrap();
+                frames.push((
+                    "",
+                    crop::rendered(data, source, crop, width as u32, height as u32)?,
+                ));
+            } else {
+                for m in &chosen {
+                    frames.push((
+                        m.id.as_str(),
+                        crop::rendered(data, source, crop, m.width as u32, m.height as u32)?,
+                    ));
+                }
+            }
+        }
+    }
     let mut original = snapshot()?;
     if let Some(first) = s.screens.values().next() {
         original.style = first.style.clone();
@@ -242,7 +268,13 @@ pub(super) fn apply_to(
     commit(data, s, d, &chosen, || {
         if let Some((_, path)) = picture {
             d.fit(&s.options.fit)?;
-            d.set(&id, &path.to_string_lossy())
+            if frames.is_empty() {
+                return d.set(&id, &path.to_string_lossy());
+            }
+            for (screen, frame) in &frames {
+                d.set(screen, &frame.to_string_lossy())?;
+            }
+            Ok(())
         } else {
             if let Some(rgb) = color {
                 set_color(rgb)?;
@@ -359,6 +391,8 @@ mod tests {
             .into_iter()
             .map(|id| Screen {
                 id: id.into(),
+                left: 0,
+                top: 0,
                 width: 800,
                 height: 600,
                 primary: id == "left",

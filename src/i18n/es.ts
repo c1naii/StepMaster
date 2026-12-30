@@ -893,6 +893,13 @@ export const es: Dict = {
     honest: "Sin milagros: la mejora depende de tu PC. Todo se revierte con un botón.",
   },
   wallpapers: {
+    crop: "Recortar",
+    zoom: "Zoom",
+    cropHint: "Arrastra para mover y usa la rueda para ampliar",
+    cropReset: "Restablecer",
+    cropSave: "Guardar y aplicar",
+    cropDefault: "Al guardar se recuperará la posición normal",
+    cropPreview: "Vista previa",
     monitor: "Monitor",
     allMonitors: "Todos los monitores",
     primary: "principal",

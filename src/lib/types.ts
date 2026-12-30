@@ -533,8 +533,10 @@ export interface WallOptions {
   shuffle: boolean;
   source: "all" | "mine" | "builtin";
 }
+export interface WallCrop { zoom: number; x: number; y: number }
 export interface WallState {
-  monitors: { id: string; width: number; height: number; primary: boolean }[];
+  crops: Record<string, WallCrop>;
+  monitors: { id: string; left: number; top: number; width: number; height: number; primary: boolean }[];
   builtin: WallItem[];
   mine: WallItem[];
   current: string | null;

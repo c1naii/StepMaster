@@ -893,6 +893,13 @@ export const en: Dict = {
     honest: "No miracles: the gain depends on your PC. Everything reverts with one button.",
   },
   wallpapers: {
+    crop: "Crop",
+    zoom: "Zoom",
+    cropHint: "Drag to move, scroll to zoom",
+    cropReset: "Reset",
+    cropSave: "Save and apply",
+    cropDefault: "Saving will restore the standard layout",
+    cropPreview: "Preview",
     monitor: "Monitor",
     allMonitors: "All monitors",
     primary: "primary",

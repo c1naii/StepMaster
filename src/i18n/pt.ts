@@ -893,6 +893,13 @@ export const pt: Dict = {
     honest: "Sem milagres: o ganho depende do seu PC. Tudo volta ao normal com um botão.",
   },
   wallpapers: {
+    crop: "Recortar",
+    zoom: "Zoom",
+    cropHint: "Arraste para mover e use a roda para ampliar",
+    cropReset: "Redefinir",
+    cropSave: "Salvar e aplicar",
+    cropDefault: "Salvar restaurará a posição normal",
+    cropPreview: "Prévia",
     monitor: "Monitor",
     allMonitors: "Todos os monitores",
     primary: "principal",

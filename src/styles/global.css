@@ -1677,6 +1677,17 @@ html[data-motion="off"] .spin {
 .wp-empty:hover:not(:disabled), .wp-empty:focus-visible { border-color: var(--text); color: var(--text); background: var(--panel); }
 .wp-drop { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; background: var(--overlay); backdrop-filter: blur(6px); pointer-events: none; }
 .wp-drop-box { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 44px 64px; border: 2px dashed var(--text); border-radius: var(--r-lg); color: var(--text); font-weight: 600; background: var(--panel); }
+.wp-edit.wp-crop { right: 80px; }
+.wp-edit.wp-crop.saved { opacity: 1; }
+.wp-crop-box { display: flex; flex-direction: column; gap: 16px; width: min(920px, 92vw); max-height: 92vh; padding: 20px; overflow: auto; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--r-lg); }
+.wp-crop-stage { position: relative; flex: none; align-self: center; overflow: hidden; cursor: grab; background: #000; border-radius: 6px; touch-action: none; user-select: none; }
+.wp-crop-stage:active { cursor: grabbing; }
+.wp-crop-stage:active::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to right, transparent calc(100% - 1px), #ffffff70 0), linear-gradient(to bottom, transparent calc(100% - 1px), #ffffff70 0); background-size: 33.3333% 33.3333%; }
+.wp-crop-stage img { position: absolute; max-width: none; max-height: none; pointer-events: none; image-orientation: none; }
+.wp-crop-controls { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.wp-crop-controls .row { flex: 1; }
+.wp-crop-controls input { flex: 1; accent-color: var(--text); cursor: pointer; }
+.wp-crop-controls output { width: 5ch; font-variant-numeric: tabular-nums; }
 .wp-viewer { display: flex; flex-direction: column; gap: 12px; max-width: 100%; }
 .wp-stage { position: relative; max-width: 100%; border-radius: var(--r-lg); overflow: hidden; background: #000; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6); }
 .wp-stage-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: opacity 220ms ease; user-select: none; }

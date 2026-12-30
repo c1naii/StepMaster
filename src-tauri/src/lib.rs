@@ -216,6 +216,7 @@ pub fn run() {
             winget::winget_search,
             wallpaper::wallpaper_state,
             wallpaper::wallpaper_set,
+            wallpaper::wallpaper_crop,
             wallpaper::wallpaper_color,
             wallpaper::wallpaper_folder,
             wallpaper::wallpaper_view,
